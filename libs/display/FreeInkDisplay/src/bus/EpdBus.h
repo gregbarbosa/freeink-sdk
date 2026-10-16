@@ -109,9 +109,9 @@ class EpdBus {
   void fillPlane(uint8_t ramCmd, uint8_t fillByte, uint16_t height, uint16_t widthBytes);
 
   // Optional timing hook for host profilers. Called once per outermost bus
-  // transfer (kind 0, with its byte count) and once per outermost BUSY wait
-  // (kind 1). Nested calls inside a plane burst or a refresh wait are not
-  // reported again. Default disabled; costs one pointer test per call.
+  // transfer (kind 0, with its byte count), command BUSY wait (kind 1) and
+  // refresh-completion wait (kind 2). Nested calls inside a plane burst or a
+  // refresh wait are not reported again. Default disabled; one pointer test.
   using PerfHook = void (*)(uint8_t kind, uint64_t startUs, uint64_t endUs, uint32_t bytes);
   static void setPerfHook(PerfHook hook) { s_perfHook = hook; }
   static PerfHook s_perfHook;
