@@ -2,6 +2,7 @@
 
 #include <BoardConfig.h>
 #include <driver/gpio.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -69,6 +70,38 @@ namespace freeink {
 // a time, so a single instance is safe. DRAM_ATTR keeps it out of flash for the
 // IRAM_ATTR ISR. Ported from the CrossPoint community-sdk EInkDisplay.
 static DRAM_ATTR SemaphoreHandle_t s_epdRefreshDone = nullptr;
+
+EpdBus::PerfHook EpdBus::s_perfHook = nullptr;
+
+namespace {
+// Reports only the outermost transfer/wait to EpdBus::s_perfHook. The bus is
+// driven from one task at a time, so plain depth counters suffice.
+uint8_t s_perfXferDepth = 0;
+uint8_t s_perfBusyDepth = 0;
+
+class PerfSpan {
+ public:
+  PerfSpan(uint8_t kind, uint32_t bytes) : _kind(kind), _bytes(bytes) {
+    uint8_t& depth = _kind == 0 ? s_perfXferDepth : s_perfBusyDepth;
+    _outer = EpdBus::s_perfHook != nullptr && depth == 0;
+    depth++;
+    if (_outer) _t0 = static_cast<uint64_t>(esp_timer_get_time());
+  }
+  ~PerfSpan() {
+    uint8_t& depth = _kind == 0 ? s_perfXferDepth : s_perfBusyDepth;
+    depth--;
+    if (_outer && EpdBus::s_perfHook != nullptr) {
+      EpdBus::s_perfHook(_kind, _t0, static_cast<uint64_t>(esp_timer_get_time()), _bytes);
+    }
+  }
+
+ private:
+  uint8_t _kind;
+  uint32_t _bytes;
+  bool _outer = false;
+  uint64_t _t0 = 0;
+};
+}  // namespace
 
 static void IRAM_ATTR epdBusyIsr() {
   if (!s_epdRefreshDone) return;
@@ -155,6 +188,7 @@ void EpdBus::reset(uint16_t extraSettleMs) {
 }
 
 void EpdBus::cmd(uint8_t c) {
+  PerfSpan perf(0, 1);
   SPI.beginTransaction(_spi);
   digitalWrite(_pins.dc, LOW);
   digitalWrite(_pins.cs, LOW);
@@ -164,6 +198,7 @@ void EpdBus::cmd(uint8_t c) {
 }
 
 void EpdBus::data(uint8_t d) {
+  PerfSpan perf(0, 1);
   SPI.beginTransaction(_spi);
   digitalWrite(_pins.dc, HIGH);
   digitalWrite(_pins.cs, LOW);
@@ -173,6 +208,7 @@ void EpdBus::data(uint8_t d) {
 }
 
 void EpdBus::data(const uint8_t* d, uint16_t len) {
+  PerfSpan perf(0, len);
   SPI.beginTransaction(_spi);
   digitalWrite(_pins.dc, HIGH);
   digitalWrite(_pins.cs, LOW);
@@ -182,6 +218,7 @@ void EpdBus::data(const uint8_t* d, uint16_t len) {
 }
 
 void EpdBus::cmdData(uint8_t c, const uint8_t* d, uint16_t len) {
+  PerfSpan perf(0, 1u + len);
   SPI.beginTransaction(_spi);
   digitalWrite(_pins.cs, LOW);
   digitalWrite(_pins.dc, LOW);
@@ -213,17 +250,20 @@ void EpdBus::endTxn() {
 }
 
 void EpdBus::rawCmd(uint8_t c) {
+  PerfSpan perf(0, 1);
   digitalWrite(_pins.dc, LOW);
   SPI.transfer(c);
   digitalWrite(_pins.dc, HIGH);
 }
 
 void EpdBus::rawData(uint8_t d) {
+  PerfSpan perf(0, 1);
   digitalWrite(_pins.dc, HIGH);
   SPI.transfer(d);
 }
 
 void EpdBus::rawWriteBytes(const uint8_t* d, uint16_t len) {
+  PerfSpan perf(0, len);
   digitalWrite(_pins.dc, HIGH);
   SPI.writeBytes(d, len);
 }
@@ -231,6 +271,7 @@ void EpdBus::rawWriteBytes(const uint8_t* d, uint16_t len) {
 void EpdBus::waitBusy(const char* tag) { waitBusy(_busy, tag); }
 
 void EpdBus::waitBusy(BusyPolarity p, const char* tag) {
+  PerfSpan perf(1, 0);
   const unsigned long start = millis();
   // Both hooks engage lazily, only once the wait has proven long (see
   // setBusyWaitHooks). longWait gates the slice hook independently of the
@@ -322,6 +363,7 @@ void EpdBus::waitBusy(BusyPolarity p, const char* tag) {
 }
 
 void EpdBus::waitRefreshComplete(const char* tag) {
+  PerfSpan perf(1, 0);
   // The X4 Pro UC production wait is level-based, not edge-qualified. Keep the
   // same one-tick/idle-HIGH rule for refresh completion so a missed assertion
   // edge can never make the caller write RAM while the waveform is still busy.
@@ -404,6 +446,7 @@ void EpdBus::waitRefreshComplete(const char* tag) {
 }
 
 void EpdBus::sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane, uint16_t height, uint16_t widthBytes) {
+  PerfSpan perf(0, 1u + static_cast<uint32_t>(height) * widthBytes);
   cmd(ramCmd);  // own CS pulse
   beginTxn();   // single CS-low burst for the whole plane
   for (int y = static_cast<int>(height) - 1; y >= 0; y--) {
@@ -414,6 +457,7 @@ void EpdBus::sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane, uint16_t hei
 
 void EpdBus::sendPlaneFlippedInverted(uint8_t ramCmd, const uint8_t* plane, uint16_t height,
                                       uint16_t widthBytes) {
+  PerfSpan perf(0, 1u + static_cast<uint32_t>(height) * widthBytes);
   // Streams ~plane[i] row-reversed without a host-side copy of the inverted
   // frame (the C3 boards have no RAM to spare for one). Same single CS-low
   // burst contract as sendPlaneFlipped().
@@ -436,6 +480,7 @@ void EpdBus::sendPlaneFlippedInverted(uint8_t ramCmd, const uint8_t* plane, uint
 }
 
 void EpdBus::fillPlane(uint8_t ramCmd, uint8_t fillByte, uint16_t height, uint16_t widthBytes) {
+  PerfSpan perf(0, 1u + static_cast<uint32_t>(height) * widthBytes);
   // Reusable constant-fill chunk; wide rows are written in multiple bursts so a
   // widthBytes larger than the chunk is streamed in full (no silent truncation).
   uint8_t chunk[128];
