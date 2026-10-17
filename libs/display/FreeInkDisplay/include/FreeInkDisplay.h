@@ -435,6 +435,13 @@ class FreeInkDisplay {
   // MAX_BUFFER_SIZE): PSRAM-first where available. Valid only after begin()
   // has seeded geometry / panel selection is final.
   uint8_t* allocFrameBufferStorage() const;
+  // Inverted (dark) mode: async refreshes send the panel a PSRAM copy of the
+  // inverted frame (_invertedFrame), so the host framebuffer stays logical while
+  // the waveform and the driver's finish-time frame sync read the copy. PSRAM
+  // single-buffer builds only; elsewhere inverted output stays blocking.
+  void prepareInvertedAsync();
+  bool invertedAsyncReady() const;
+  const uint8_t* fillInvertedFrame();
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
   // Downgrade a FAST request to HALF when the secondary (previous-frame) buffer is
   // released and the caller hasn't opted into single-buffer fast-diff — mirrors the
@@ -503,6 +510,7 @@ class FreeInkDisplay {
   // Overlay grayscale passes are allowed in the current polarity.
   bool grayAllowed() const;
   bool _inversionDirty = false;
+  uint8_t* _invertedFrame = nullptr;  // see prepareInvertedAsync()
 
   // Runtime display geometry (seeded from the driver at begin()).
   uint16_t displayWidth = DISPLAY_WIDTH;
