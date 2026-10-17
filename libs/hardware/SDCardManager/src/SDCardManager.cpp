@@ -89,6 +89,9 @@ FsBlockDeviceInterface* SDCardManager::detachFilesystemForRawAccess() {
   if (!initialized || !_dev) return nullptr;
   if (!syncFilesystem()) return nullptr;
   _vol.end();
+#if FREEINK_SD_SDMMC
+  _dev->setWriteBehind(false);  // USB-MSC writes have no sync points
+#endif
   initialized = false;
   cachedTotalBytes = 0;
   cachedUsedBytes = 0;

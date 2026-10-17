@@ -17,6 +17,12 @@
 // sdmmc_card_init). If a card or socket fails the sector-0 check at high speed, the last two
 // mount attempts fall back to 20 MHz. Measured on the X4 Pro (SpeedInk SDBENCH): sequential
 // reads 2.0 -> 3.5 MB/s, small-file create/write/close 13.8 -> 9.8 ms.
+// PSRAM read cache size in KiB (0 disables). Allocation failure, or a board without PSRAM,
+// leaves the cache off and every read goes to the card as before.
+#ifndef FREEINK_SDMMC_CACHE_KB
+#define FREEINK_SDMMC_CACHE_KB 1024
+#endif
+
 #ifndef FREEINK_SDMMC_FREQ_KHZ
 #define FREEINK_SDMMC_FREQ_KHZ SDMMC_FREQ_HIGHSPEED
 #endif
@@ -150,11 +156,14 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
     return false;
   }
   _card = card;
+  cacheInit();
   if (Serial) Serial.printf("[%lu] [SD] SDMMC mounted at %d kHz\n", millis(), card->real_freq_khz);
   return true;
 }
 
 void SdmmcBlockDevice::end() {
+  flushWrites();
+  cacheFree();
   if (_card) {
     free(_card);
     _card = nullptr;
@@ -170,8 +179,79 @@ void SdmmcBlockDevice::end() {
 // internal RAM and word-aligned. SdFat's cache buffers aren't guaranteed to be
 // (PSRAM / arbitrary alignment), which makes sdmmc_read/write_sectors fail. Bounce
 // through a DMA-capable buffer. (heap_caps_aligned_alloc via MALLOC_CAP_DMA.)
+void SdmmcBlockDevice::cacheInit() {
+  cacheFree();
+  const size_t chunks = static_cast<size_t>(FREEINK_SDMMC_CACHE_KB) * 1024 / kCacheChunkBytes;
+  if (chunks == 0) return;
+  _cache = static_cast<uint8_t*>(heap_caps_malloc(chunks * kCacheChunkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  _cacheTags = static_cast<uint32_t*>(malloc(chunks * sizeof(uint32_t)));
+  if (!_cache || !_cacheTags) {
+    cacheFree();
+    if (Serial) Serial.printf("[%lu] [SD] SDMMC read cache off (no PSRAM)\n", millis());
+    return;
+  }
+  for (size_t i = 0; i < chunks; i++) _cacheTags[i] = UINT32_MAX;
+  _cacheChunks = chunks;
+  _wbData = static_cast<uint8_t*>(heap_caps_malloc(kWriteBufSectors * kSectorSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  _wbSectors = static_cast<Sector_t*>(malloc(kWriteBufSectors * sizeof(Sector_t)));
+  _wbCount = 0;
+  _wbEnabled = _wbData && _wbSectors;
+}
+
+void SdmmcBlockDevice::cacheFree() {
+  if (_wbData) heap_caps_free(_wbData);
+  if (_wbSectors) free(_wbSectors);
+  _wbData = nullptr;
+  _wbSectors = nullptr;
+  _wbCount = 0;
+  _wbEnabled = false;
+  if (_cache) heap_caps_free(_cache);
+  if (_cacheTags) free(_cacheTags);
+  _cache = nullptr;
+  _cacheTags = nullptr;
+  _cacheChunks = 0;
+}
+
 bool SdmmcBlockDevice::readSectors(Sector_t sector, uint8_t* dst, size_t ns) {
   if (!_card || !_dmaBuffer || !dst || ns == 0) return false;
+  if (!_cacheChunks) {
+    if (!readUncached(sector, dst, ns)) return false;
+    overlayPending(sector, dst, ns);
+    return true;
+  }
+  const Sector_t total = sectorCount();
+  while (ns > 0) {
+    const uint32_t chunk = static_cast<uint32_t>(sector / kCacheChunkSectors);
+    const size_t offset = static_cast<size_t>(sector % kCacheChunkSectors);
+    const size_t count = (kCacheChunkSectors - offset) < ns ? (kCacheChunkSectors - offset) : ns;
+    const size_t slot = chunk % _cacheChunks;
+    uint8_t* line = _cache + slot * kCacheChunkBytes;
+    if (_cacheTags[slot] != chunk) {
+      const Sector_t first = static_cast<Sector_t>(chunk) * kCacheChunkSectors;
+      if (first + kCacheChunkSectors > total) {  // last partial chunk
+        if (!readUncached(sector, dst, ns)) return false;
+        overlayPending(sector, dst, ns);
+        return true;
+      }
+      _cacheTags[slot] = UINT32_MAX;
+      if (sdmmc_read_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, first, kCacheChunkSectors) != ESP_OK)
+        return false;
+      memcpy(line, _dmaBuffer, kCacheChunkBytes);
+      overlayPending(first, line, kCacheChunkSectors);  // the card is behind the write buffer
+      _cacheTags[slot] = chunk;
+      _cacheMisses++;
+    } else {
+      _cacheHits++;
+    }
+    memcpy(dst, line + offset * kSectorSize, count * kSectorSize);
+    sector += count;
+    dst += count * kSectorSize;
+    ns -= count;
+  }
+  return true;
+}
+
+bool SdmmcBlockDevice::readUncached(Sector_t sector, uint8_t* dst, size_t ns) {
   while (ns > 0) {
     const size_t count = ns > kMaxTransferSectors ? kMaxTransferSectors : ns;
     const size_t bytes = count * kSectorSize;
@@ -184,13 +264,93 @@ bool SdmmcBlockDevice::readSectors(Sector_t sector, uint8_t* dst, size_t ns) {
   return true;
 }
 
+void SdmmcBlockDevice::updateCachedCopy(Sector_t sector, const uint8_t* src) {
+  if (!_cacheChunks) return;
+  const uint32_t chunk = static_cast<uint32_t>(sector / kCacheChunkSectors);
+  const size_t slot = chunk % _cacheChunks;
+  if (_cacheTags[slot] == chunk) {
+    memcpy(_cache + slot * kCacheChunkBytes + (sector % kCacheChunkSectors) * kSectorSize, src, kSectorSize);
+  }
+}
+
+void SdmmcBlockDevice::overlayPending(Sector_t sector, uint8_t* dst, size_t ns) const {
+  for (size_t i = 0; i < _wbCount; i++) {
+    const Sector_t s = _wbSectors[i];
+    if (s >= sector && s < sector + ns) memcpy(dst + (s - sector) * kSectorSize, _wbData + i * kSectorSize, kSectorSize);
+  }
+}
+
 bool SdmmcBlockDevice::writeSectors(Sector_t sector, const uint8_t* src, size_t ns) {
   if (!_card || !_dmaBuffer || !src || ns == 0) return false;
+  if (!_wbEnabled) return writeThrough(sector, src, ns);
+  for (size_t n = 0; n < ns; n++) {
+    const Sector_t s = sector + n;
+    const uint8_t* data = src + n * kSectorSize;
+    size_t i = 0;
+    while (i < _wbCount && _wbSectors[i] != s) i++;
+    if (i == _wbCount) {
+      if (_wbCount == kWriteBufSectors && !flushWrites()) return false;
+      i = _wbCount++;
+      _wbSectors[i] = s;
+    }
+    memcpy(_wbData + i * kSectorSize, data, kSectorSize);
+    updateCachedCopy(s, data);
+  }
+  return true;
+}
+
+bool SdmmcBlockDevice::flushWrites() {
+  if (_wbCount == 0) return true;
+  if (!_card || !_dmaBuffer) return false;
+  _wbFlushes++;
+  // Arrival order, merging runs of consecutive sectors into one command (up to the bounce buffer).
+  size_t i = 0;
+  while (i < _wbCount) {
+    size_t run = 1;
+    while (i + run < _wbCount && run < kMaxTransferSectors && _wbSectors[i + run] == _wbSectors[i] + run) run++;
+    memcpy(_dmaBuffer, _wbData + i * kSectorSize, run * kSectorSize);
+    if (sdmmc_write_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, _wbSectors[i], run) != ESP_OK) {
+      // Keep the unwritten tail pending so a later sync can retry it.
+      memmove(_wbSectors, _wbSectors + i, (_wbCount - i) * sizeof(Sector_t));
+      memmove(_wbData, _wbData + i * kSectorSize, (_wbCount - i) * kSectorSize);
+      _wbCount -= i;
+      return false;
+    }
+    _wbCommands++;
+    _wbSectorsWritten += run;
+    i += run;
+  }
+  _wbCount = 0;
+  return true;
+}
+
+void SdmmcBlockDevice::setWriteBehind(bool on) {
+  if (!on) flushWrites();
+  _wbEnabled = on && _wbData && _wbSectors;
+}
+
+bool SdmmcBlockDevice::writeThrough(Sector_t sector, const uint8_t* src, size_t ns) {
   while (ns > 0) {
     const size_t count = ns > kMaxTransferSectors ? kMaxTransferSectors : ns;
     const size_t bytes = count * kSectorSize;
     memcpy(_dmaBuffer, src, bytes);
-    if (sdmmc_write_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count) != ESP_OK) return false;
+    if (sdmmc_write_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, sector, count) != ESP_OK) {
+      // The card may hold part of this write: drop the cached chunks it touches.
+      for (size_t i = 0; i < count && _cacheChunks; i++) {
+        const uint32_t chunk = static_cast<uint32_t>((sector + i) / kCacheChunkSectors);
+        if (_cacheTags[chunk % _cacheChunks] == chunk) _cacheTags[chunk % _cacheChunks] = UINT32_MAX;
+      }
+      return false;
+    }
+    for (size_t i = 0; i < count && _cacheChunks; i++) {
+      const Sector_t s = sector + i;
+      const uint32_t chunk = static_cast<uint32_t>(s / kCacheChunkSectors);
+      const size_t slot = chunk % _cacheChunks;
+      if (_cacheTags[slot] == chunk) {
+        memcpy(_cache + slot * kCacheChunkBytes + (s % kCacheChunkSectors) * kSectorSize, _dmaBuffer + i * kSectorSize,
+               kSectorSize);
+      }
+    }
     sector += count;
     src += bytes;
     ns -= count;
@@ -205,10 +365,15 @@ void SdmmcBlockDevice::describe(char* out, size_t n) const {
     snprintf(out, n, "none");
     return;
   }
-  snprintf(out, n, "name=%.8s mfg=0x%02x oem=0x%04x rev=%u date=%u width=%u max_khz=%u real_khz=%d hs=%d sectors=%lu",
+  snprintf(out, n,
+           "name=%.8s mfg=0x%02x oem=0x%04x rev=%u date=%u width=%u max_khz=%u real_khz=%d hs=%d sectors=%lu "
+           "cache_kb=%u cache_hits=%lu cache_misses=%lu wb=%d wb_flushes=%lu wb_cmds=%lu wb_sectors=%lu",
            card->cid.name, card->cid.mfg_id, card->cid.oem_id, card->cid.revision, card->cid.date,
            1u << card->log_bus_width, static_cast<unsigned>(card->max_freq_khz), card->real_freq_khz,
-           card->max_freq_khz >= SDMMC_FREQ_HIGHSPEED ? 1 : 0, static_cast<unsigned long>(card->csd.capacity));
+           card->max_freq_khz >= SDMMC_FREQ_HIGHSPEED ? 1 : 0, static_cast<unsigned long>(card->csd.capacity),
+           static_cast<unsigned>(_cacheChunks * kCacheChunkBytes / 1024), static_cast<unsigned long>(_cacheHits),
+           static_cast<unsigned long>(_cacheMisses), _wbEnabled ? 1 : 0, static_cast<unsigned long>(_wbFlushes),
+           static_cast<unsigned long>(_wbCommands), static_cast<unsigned long>(_wbSectorsWritten));
 }
 
 Sector_t SdmmcBlockDevice::sectorCount() {
