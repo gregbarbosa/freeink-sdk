@@ -37,6 +37,8 @@ class SdmmcBlockDevice : public FsBlockDeviceInterface {
   bool writeSectors(Sector_t sector, const uint8_t* src, size_t ns) override;
   Sector_t sectorCount() override;
   bool syncDevice() override { return true; }
+  // One-line card and bus description (CID name, manufacturer, bus width, clock) for logs.
+  void describe(char* out, size_t n) const;
 
  private:
   static constexpr size_t kSectorSize = 512;

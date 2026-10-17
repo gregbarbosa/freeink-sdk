@@ -12,6 +12,15 @@
 #include "driver/sdmmc_host.h"
 #include "sdmmc_cmd.h"
 
+// Data clock. SDMMC_FREQ_DEFAULT is 20 MHz in esp-idf (sd_protocol_types.h); the OEM firmware
+// runs the card at 40 MHz high speed (SDMMC_FREQ_HIGHSPEED, switched with CMD6 inside
+// sdmmc_card_init). If a card or socket fails the sector-0 check at high speed, the last two
+// mount attempts fall back to 20 MHz. Measured on the X4 Pro (SpeedInk SDBENCH): sequential
+// reads 2.0 -> 3.5 MB/s, small-file create/write/close 13.8 -> 9.8 ms.
+#ifndef FREEINK_SDMMC_FREQ_KHZ
+#define FREEINK_SDMMC_FREQ_KHZ SDMMC_FREQ_HIGHSPEED
+#endif
+
 namespace freeink {
 
 bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
@@ -45,7 +54,7 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
   // only, and the data clock at 40 MHz. The read timeouts we chased earlier were a
   // mount-sequencing problem, not a clock-margin one — see the retry loop below.
   sdmmc_host_t host = SDMMC_HOST_DEFAULT();
-  host.max_freq_khz = SDMMC_FREQ_DEFAULT;  // 40 MHz
+  host.max_freq_khz = FREEINK_SDMMC_FREQ_KHZ;
 
   // Slot pin map. The ESP32-S3 routes SDMMC through the GPIO matrix, so the data
   // and clock/command lines are assignable (unlike the classic ESP32's fixed slot).
@@ -113,6 +122,8 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
       digitalWrite(sdPwr, LOW);  // run with the enable held LOW
       delay(120);
     }
+    host.max_freq_khz =
+        (attempt >= 2 && FREEINK_SDMMC_FREQ_KHZ > SDMMC_FREQ_DEFAULT) ? SDMMC_FREQ_DEFAULT : FREEINK_SDMMC_FREQ_KHZ;
     esp_err_t e = sdmmc_card_init(&host, card);
     if (e != ESP_OK && card->csd.capacity == 0) {
       mountErr = e;  // failed before CSD — nothing to read; power-cycle and retry
@@ -133,6 +144,7 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
     return false;
   }
   _card = card;
+  if (Serial) Serial.printf("[%lu] [SD] SDMMC mounted at %d kHz\n", millis(), card->real_freq_khz);
   return true;
 }
 
@@ -178,6 +190,19 @@ bool SdmmcBlockDevice::writeSectors(Sector_t sector, const uint8_t* src, size_t 
     ns -= count;
   }
   return true;
+}
+
+void SdmmcBlockDevice::describe(char* out, size_t n) const {
+  if (!out || n == 0) return;
+  const auto* card = static_cast<const sdmmc_card_t*>(_card);
+  if (!card) {
+    snprintf(out, n, "none");
+    return;
+  }
+  snprintf(out, n, "name=%.8s mfg=0x%02x oem=0x%04x rev=%u date=%u width=%u max_khz=%u real_khz=%d hs=%d sectors=%lu",
+           card->cid.name, card->cid.mfg_id, card->cid.oem_id, card->cid.revision, card->cid.date,
+           1u << card->log_bus_width, static_cast<unsigned>(card->max_freq_khz), card->real_freq_khz,
+           card->max_freq_khz >= SDMMC_FREQ_HIGHSPEED ? 1 : 0, static_cast<unsigned long>(card->csd.capacity));
 }
 
 Sector_t SdmmcBlockDevice::sectorCount() {
