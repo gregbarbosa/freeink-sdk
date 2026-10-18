@@ -550,7 +550,13 @@ uint8_t* FreeInkDisplay::lendBuildStorage(uint32_t* sizeOut) {
     if (sizeOut != nullptr) *sizeOut = 0;
     return nullptr;
   }
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  // A refresh in flight that reads a private copy (the inverted copy or the
+  // async shadow) keeps running: only one that reads these bytes must finish.
+  if (_pendingSingleBufferFrame == nullptr || _pendingSingleBufferFrame == frameBuffer0) syncPendingAsync();
+#else
   syncPendingAsync();  // a refresh in flight was reading these bytes
+#endif
   _buildLent = true;
   frameBuffer = nullptr;                          // rendering is unavailable while the bytes are lent
   _shadowValid = false;                           // controller baseline no longer matches

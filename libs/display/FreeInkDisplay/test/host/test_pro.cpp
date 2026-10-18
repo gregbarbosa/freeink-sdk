@@ -260,7 +260,17 @@ static void testInvertedAsync() {
     display.displayBufferAsyncNoShadow(FreeInkDisplay::FAST_REFRESH);
     assert(display.isRefreshPending());
     assert(std::memcmp(display.getFrameBuffer(),content.data(),content.size())==0);
-    if (redraw) std::memcpy(display.getFrameBuffer(),other.data(),other.size());
+    if (redraw) {
+      // Lending the frame as build scratch must not wait for a refresh that
+      // reads only the inverted copy, and must not reach the panel.
+      uint32_t size=0;
+      uint8_t* scratch=display.lendBuildStorage(&size);
+      assert(scratch!=nullptr && size==content.size());
+      assert(display.isRefreshPending()==inverted);
+      std::memset(scratch,0x5A,size);
+      display.returnBuildStorage();
+      std::memcpy(display.getFrameBuffer(),other.data(),other.size());
+    }
     display.completeDisplay();
     assert(!display.isRefreshPending());
     for (const auto& w : display._bus.writes)
@@ -284,6 +294,11 @@ static void testInvertedAsync() {
   };
   const auto light=run(false,inv,false);
   const auto dark=run(true,img,true);
+  // Light mode: the lend waits for the refresh, so the redraw after it is not sent either.
+  const auto lightLend=run(false,inv,true);
+  assert(light.size()==lightLend.size());
+  for (size_t i=0; i<light.size(); ++i)
+    assert(light[i].command==lightLend[i].command && light[i].bytes==lightLend[i].bytes);
   assert(light.size()==dark.size());
   for (size_t i=0; i<light.size(); ++i)
     assert(light[i].command==dark[i].command && light[i].bytes==dark[i].bytes);
