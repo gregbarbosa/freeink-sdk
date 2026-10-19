@@ -609,8 +609,14 @@ void FreeInkDisplay::syncPendingAsync() {
 }
 
 bool FreeInkDisplay::supportsAsyncRefresh() const {
-  return (!_inverted || invertedAsyncReady()) && !_inversionDirty && _driver != nullptr &&
-         _driver->supportsAsyncDisplay();
+  // Inverted output defers only through the inverted copy. With the copy, the
+  // first refresh after a polarity change may defer too (see displayAsyncImpl).
+  return (!_inverted || invertedAsyncReady()) && (!_inversionDirty || dirtyInvertedAsyncReady()) &&
+         _driver != nullptr && _driver->supportsAsyncDisplay();
+}
+
+bool FreeInkDisplay::dirtyInvertedAsyncReady() const {
+  return _inverted && invertedAsyncReady() && _driver != nullptr && _driver->asyncDisplayMatchesBlocking();
 }
 
 GrayscaleCapabilities FreeInkDisplay::grayscaleCapabilities(GrayscaleMode mode) const {
@@ -676,8 +682,9 @@ void FreeInkDisplay::displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool
   // Deferred paths may re-read the frame after returning or allow the caller
   // to draw immediately, so inverted output goes through the inverted copy
   // below, or takes the safe blocking path when there is none. The first
-  // refresh after a polarity change stays blocking (it is promoted to HALF).
-  if (_inversionDirty || (_inverted && !invertedAsyncReady())) {
+  // refresh after a polarity change is promoted to HALF; it stays blocking
+  // unless it can go out through the inverted copy.
+  if ((_inversionDirty && !dirtyInvertedAsyncReady()) || (_inverted && !invertedAsyncReady())) {
     displayBuffer(mode, turnOffScreen);
     return;
   }
@@ -696,6 +703,10 @@ void FreeInkDisplay::displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool
     // the shadow and the shadow-free contracts hold). Like the shadow-free
     // path, the controller RAM stays the differential baseline (prev =
     // nullptr): it holds the inverted previous frame from the last refresh.
+    // First refresh after setInverted(true): the same HALF the blocking path
+    // runs, with the same plane bytes, so it needs no old-polarity baseline.
+    if (_inversionDirty && mode == FAST_REFRESH) mode = HALF_REFRESH;
+    _inversionDirty = false;
     const uint8_t* inverted = fillInvertedFrame();
     _refreshPending = _driver->displayStart(_bus, inverted, nullptr, toInternal(mode), turnOffScreen);
     _pendingSingleBufferFrame = inverted;

@@ -61,6 +61,10 @@ class PanelDriver {
   // drivers without a trial call, and lets hosts size overlap buffers up
   // front. Must agree with what displayStart() actually returns.
   virtual bool supportsAsyncDisplay() const { return false; }
+  // True when displayStart() + displayFinish() send the panel exactly what
+  // display() sends, including the baseline left for the next refresh. Lets
+  // the first refresh after a polarity change defer (FreeInkDisplay).
+  virtual bool asyncDisplayMatchesBlocking() const { return false; }
 
   // Two-call refresh split (CrossPoint EInkDisplay::triggerDisplay/completeDisplay).
   // For the shadowed async path the facade passes its own baseline copy as

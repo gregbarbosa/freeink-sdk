@@ -76,6 +76,8 @@ class Uc8279X4Driver : public PanelDriver {
   bool displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
   void displayFinish(EpdBus& bus, const uint8_t* fb) override;
   bool supportsAsyncDisplay() const override { return true; }
+  // displayFinish() syncs the old plane from the frame, as display() does.
+  bool asyncDisplayMatchesBlocking() const override { return true; }
 
   void requestResync(uint8_t settlePasses) override;
   void skipInitialResync() override;

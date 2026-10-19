@@ -243,6 +243,64 @@ static void testInvertedAsync() {
     assert(light[i].command==dark[i].command && light[i].bytes==dark[i].bytes);
 }
 
+// The first refresh after setInverted(true) (boot in dark mode) may defer
+// through the inverted copy: it must send the panel exactly what the blocking
+// HALF sends, keep the host frame logical, and leave the same baseline for the
+// next ordinary refresh. Without the copy it stays blocking.
+template<class Driver>
+static void testDirtyInvertedAsync() {
+  const auto img=frame(23), next=frame(61);
+  auto run=[&](bool async) {
+    Driver driver;
+    FreeInkDisplay display(12,11,13,18,14,6);
+    display._driver=&driver;
+    display.begin();
+    display.setInverted(true);
+    assert(display._inversionDirty);
+    display._bus.clear();
+    std::memcpy(display.getFrameBuffer(),img.data(),img.size());
+    if (async) {
+#if FREEINK_FB_PSRAM && defined(EINK_DISPLAY_SINGLE_BUFFER_MODE)
+    if (driver.asyncDisplayMatchesBlocking()) {
+      assert(display.supportsAsyncRefresh());
+      display.displayBufferAsyncNoShadow(FreeInkDisplay::FAST_REFRESH);
+      assert(display.isRefreshPending() && !display._inversionDirty);
+      assert(std::memcmp(display.getFrameBuffer(),img.data(),img.size())==0);
+      // The frame is free: a redraw before finish must not reach the panel.
+      std::memcpy(display.getFrameBuffer(),next.data(),next.size());
+      display.completeDisplay();
+      assert(!display.isRefreshPending());
+    } else {
+      // SSD1677's deferred finish skips the baseline resync: stay blocking.
+      assert(!display.supportsAsyncRefresh());
+      display.displayBufferAsyncNoShadow(FreeInkDisplay::FAST_REFRESH);
+      assert(!display.isRefreshPending() && !display._inversionDirty);
+      std::memcpy(display.getFrameBuffer(),next.data(),next.size());
+    }
+#else
+      assert(!display.supportsAsyncRefresh());
+      display.displayBufferAsyncNoShadow(FreeInkDisplay::FAST_REFRESH);
+      assert(!display.isRefreshPending() && !display._inversionDirty);
+      std::memcpy(display.getFrameBuffer(),next.data(),next.size());
+#endif
+    } else {
+      display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+      assert(!display._inversionDirty);
+      std::memcpy(display.getFrameBuffer(),next.data(),next.size());
+    }
+    // The next ordinary refresh diffs against what the first one left.
+    display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+    auto writes=display._bus.writes;
+    display.setInverted(false);
+    display.releaseBuffers();
+    return writes;
+  };
+  const auto blocking=run(false), deferred=run(true);
+  assert(blocking.size()==deferred.size());
+  for (size_t i=0; i<blocking.size(); ++i)
+    assert(blocking[i].command==deferred[i].command && blocking[i].bytes==deferred[i].bytes);
+}
+
 // A driver with no grayscale implementation must never advertise support.
 class BwOnlyDriver : public PanelDriver {
  public:
@@ -713,5 +771,8 @@ int main(int argc, char** argv) {
   testAsyncFrame<Uc8279X4Driver>();
   testInvertedAsync<Ssd1677Driver>();
   testInvertedAsync<Uc8279X4Driver>();
+  testDirtyInvertedAsync<Uc8179Driver>();
+  testDirtyInvertedAsync<Uc8279X4Driver>();
+  testDirtyInvertedAsync<Ssd1677Driver>();
   std::puts("Pro plane bytes, transaction counts, clean refreshes, power state and async frame ownership passed");
 }
