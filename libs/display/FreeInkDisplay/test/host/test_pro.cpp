@@ -301,6 +301,37 @@ static void testDirtyInvertedAsync() {
     assert(blocking[i].command==deferred[i].command && blocking[i].bytes==deferred[i].bytes);
 }
 
+// Wake over a saved frame: restoreVisibleFrame() loads the old plane with the
+// panel bytes the glass shows (inverted in dark mode) and the next Fast
+// refresh is a differential partial, not a full clear. Single-buffer only.
+static void testRestoreVisibleFrame() {
+  const auto shown=frame(77), next=frame(19);
+  for (bool inverted : {false, true}) {
+    Uc8179Driver driver;
+    FreeInkDisplay display(12,11,13,18,14,6);
+    display._driver=&driver;
+    display.begin();
+    display.setInverted(inverted);
+    std::memcpy(display.getFrameBuffer(),shown.data(),shown.size());
+    display._bus.clear();
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+    assert(display.restoreVisibleFrame());
+    assert(!display._inversionDirty);
+    assert(std::memcmp(display.getFrameBuffer(),shown.data(),shown.size())==0);
+    assert(display._bus.writes.size()==1 && display._bus.writes[0].command==0x10);
+    std::memcpy(display.getFrameBuffer(),next.data(),next.size());
+    display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+    bool partial=false;
+    for (const auto& w : display._bus.writes) partial = partial || w.command==0x91;
+    assert(partial);
+#else
+    assert(!display.restoreVisibleFrame());
+#endif
+    display.setInverted(false);
+    display.releaseBuffers();
+  }
+}
+
 // A driver with no grayscale implementation must never advertise support.
 class BwOnlyDriver : public PanelDriver {
  public:
@@ -774,5 +805,6 @@ int main(int argc, char** argv) {
   testDirtyInvertedAsync<Uc8179Driver>();
   testDirtyInvertedAsync<Uc8279X4Driver>();
   testDirtyInvertedAsync<Ssd1677Driver>();
+  testRestoreVisibleFrame();
   std::puts("Pro plane bytes, transaction counts, clean refreshes, power state and async frame ownership passed");
 }

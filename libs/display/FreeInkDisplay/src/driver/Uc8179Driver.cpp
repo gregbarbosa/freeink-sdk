@@ -485,6 +485,17 @@ void Uc8179Driver::requestResync(uint8_t settlePasses) {
 
 void Uc8179Driver::skipInitialResync() { _needFullClear = false; }
 
+bool Uc8179Driver::restoreOldPlane(EpdBus& bus, const uint8_t* panelFrame) {
+  if (panelFrame == nullptr || _directGrayConfigured) return false;
+  // The same OLD-plane write displayFinish() makes after a refresh.
+  streamPlane(bus, CMD_DTM1, panelFrame);
+  _oldPlaneValid = true;
+  _bwPlanesSynced = false;
+  _needFullClear = false;
+  _redriveAfterGray = false;
+  return true;
+}
+
 void Uc8179Driver::deepSleep(EpdBus& bus) {
   _directGrayOnPanel = false;
   _absoluteInput = false;

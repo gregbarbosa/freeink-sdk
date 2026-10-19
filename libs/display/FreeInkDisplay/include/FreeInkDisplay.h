@@ -272,6 +272,9 @@ class FreeInkDisplay {
 
   // Hint the X3 policy to run a one-shot full resync on next update.
   void requestResync(uint8_t settlePasses = 0);
+  // After a reset (wake), tell the controller the framebuffer is what the glass
+  // still shows, so the first paint can be a Fast refresh. Single-buffer only.
+  bool restoreVisibleFrame();
   void skipInitialResync();
   void beginDisplayWork();
   void abortPostRefresh();

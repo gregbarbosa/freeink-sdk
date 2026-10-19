@@ -197,6 +197,15 @@ class PanelDriver {
 
   // --- optional, controller-specific hooks (no-op by default) ---
   virtual void requestResync(uint8_t settlePasses) { (void)settlePasses; }
+  // Load the controller's old-image plane with the frame the glass still shows
+  // (panel bytes, already inverted for dark mode), so the next Fast refresh
+  // diffs against it instead of starting with a full clear. False if the
+  // driver cannot.
+  virtual bool restoreOldPlane(EpdBus& bus, const uint8_t* panelFrame) {
+    (void)bus;
+    (void)panelFrame;
+    return false;
+  }
   virtual void skipInitialResync() {}
   // Content-polarity hint: true while the facade is rendering inverted (dark
   // background) frames. Differential drivers idle unchanged pixels, so on a

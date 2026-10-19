@@ -75,6 +75,7 @@ class Uc8179Driver : public PanelDriver {
   bool asyncDisplayMatchesBlocking() const override { return true; }
 
   void requestResync(uint8_t settlePasses) override;
+  bool restoreOldPlane(EpdBus& bus, const uint8_t* panelFrame) override;
   void skipInitialResync() override;
 
   // --- 4-level grayscale (anti-aliasing) ---

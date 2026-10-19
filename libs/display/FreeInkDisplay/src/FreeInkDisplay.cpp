@@ -1041,6 +1041,30 @@ void FreeInkDisplay::requestResync(uint8_t settlePasses) {
   if (_driver) _driver->requestResync(settlePasses);
 }
 
+bool FreeInkDisplay::restoreVisibleFrame() {
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  if (!_driver || !frameBuffer) return false;
+  cancelGrayscalePass();
+  syncPendingAsync();
+  bool restored;
+  if (_inverted) {
+    invertBytes(frameBuffer, bufferSize);
+    restored = _driver->restoreOldPlane(_bus, frameBuffer);
+    invertBytes(frameBuffer, bufferSize);
+  } else {
+    restored = _driver->restoreOldPlane(_bus, frameBuffer);
+  }
+  if (restored) {
+    // The old plane now holds the current polarity: no HALF promotion needed.
+    _inversionDirty = false;
+    _shadowValid = false;
+  }
+  return restored;
+#else
+  return false;
+#endif
+}
+
 void FreeInkDisplay::skipInitialResync() {
   if (_driver) _driver->skipInitialResync();
 }
