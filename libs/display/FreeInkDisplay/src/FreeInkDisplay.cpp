@@ -303,7 +303,7 @@ void FreeInkDisplay::begin() {
 #endif
 
   _driver->begin(_bus);
-  if (_inverted) prepareInvertedAsync();
+  prepareAsyncCopy();
 }
 
 // ============================================================================
@@ -408,41 +408,45 @@ void FreeInkDisplay::setInverted(const bool inverted) {
   _shadowValid = false;
   _redRamSynced = false;
   if (_driver) _driver->setBackgroundHint(inverted);
-  if (inverted) {
-    prepareInvertedAsync();
-  } else {
-    free(_invertedFrame);  // no refresh is pending (synced above)
-    _invertedFrame = nullptr;
-  }
+  prepareAsyncCopy();
 }
 
-void FreeInkDisplay::prepareInvertedAsync() {
+void FreeInkDisplay::prepareAsyncCopy() {
 #if FREEINK_FB_PSRAM && defined(EINK_DISPLAY_SINGLE_BUFFER_MODE)
   // bufferSize is seeded by begin(); setInverted() may run before it, so
   // begin() calls this again. PSRAM only: on internal-RAM devices a second
-  // framebuffer-sized block costs too much, and dark mode stays blocking.
-  if (_invertedFrame || bufferSize == 0) return;
-  _invertedFrame = static_cast<uint8_t*>(heap_caps_malloc(bufferSize, MALLOC_CAP_SPIRAM));
+  // framebuffer-sized block costs too much, and async output keeps the
+  // frame-intact (noShadow) contract, with dark mode blocking.
+  if (_asyncCopy || bufferSize == 0) return;
+  _asyncCopy = static_cast<uint8_t*>(heap_caps_malloc(bufferSize, MALLOC_CAP_SPIRAM));
 #endif
 }
 
-bool FreeInkDisplay::invertedAsyncReady() const {
+bool FreeInkDisplay::asyncCopyReady() const {
 #ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
-  return _invertedFrame != nullptr;
+  return _asyncCopy != nullptr;
 #else
   return false;
 #endif
 }
 
-const uint8_t* FreeInkDisplay::fillInvertedFrame() {
+bool FreeInkDisplay::asyncRefreshUsesPrivateCopy() const {
+  return asyncCopyReady() && !_inversionDirty && _driver != nullptr && _driver->supportsAsyncDisplay();
+}
+
+const uint8_t* FreeInkDisplay::fillAsyncCopy() {
+  if (!_inverted) {
+    memcpy(_asyncCopy, frameBuffer, bufferSize);
+    return _asyncCopy;
+  }
   // Word-wise: both blocks come from malloc (aligned) and bufferSize is a
   // multiple of 4 on every panel; a byte tail covers anything else.
   const uint32_t words = bufferSize / 4;
   const uint32_t* src = reinterpret_cast<const uint32_t*>(frameBuffer);
-  uint32_t* dst = reinterpret_cast<uint32_t*>(_invertedFrame);
+  uint32_t* dst = reinterpret_cast<uint32_t*>(_asyncCopy);
   for (uint32_t i = 0; i < words; ++i) dst[i] = ~src[i];
-  for (uint32_t i = words * 4; i < bufferSize; ++i) _invertedFrame[i] = static_cast<uint8_t>(~frameBuffer[i]);
-  return _invertedFrame;
+  for (uint32_t i = words * 4; i < bufferSize; ++i) _asyncCopy[i] = static_cast<uint8_t>(~frameBuffer[i]);
+  return _asyncCopy;
 }
 
 bool FreeInkDisplay::toggleInverted() {
@@ -709,7 +713,7 @@ void FreeInkDisplay::powerOffBetweenFrames() {
 }
 
 bool FreeInkDisplay::supportsAsyncRefresh() const {
-  return (!_inverted || invertedAsyncReady()) && !_inversionDirty && _driver != nullptr &&
+  return (!_inverted || asyncCopyReady()) && !_inversionDirty && _driver != nullptr &&
          _driver->supportsAsyncDisplay();
 }
 
@@ -785,7 +789,7 @@ void FreeInkDisplay::displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool
   // to draw immediately, so inverted output goes through the inverted copy
   // below, or takes the safe blocking path when there is none. The first
   // refresh after a polarity change stays blocking (it is promoted to HALF).
-  if (_inversionDirty || (_inverted && !invertedAsyncReady())) {
+  if (_inversionDirty || (_inverted && !asyncCopyReady())) {
     displayBuffer(mode, turnOffScreen);
     return;
   }
@@ -799,15 +803,15 @@ void FreeInkDisplay::displayAsyncImpl(RefreshMode mode, bool turnOffScreen, bool
   DisplayPmLock pmLock;
   syncPendingAsync();
 #ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
-  if (_inverted) {
-    // The panel and the driver's finish-time frame sync read only the copy, so
-    // the host frame stays logical and the caller may redraw at once (both
-    // the shadow and the shadow-free contracts hold). Like the shadow-free
-    // path, the controller RAM stays the differential baseline (prev =
-    // nullptr): it holds the inverted previous frame from the last refresh.
-    const uint8_t* inverted = fillInvertedFrame();
-    _refreshPending = _driver->displayStart(_bus, inverted, nullptr, toInternal(mode), turnOffScreen);
-    _pendingSingleBufferFrame = inverted;
+  if (asyncCopyReady()) {
+    // The panel and the driver's finish-time frame sync read only the copy
+    // (inverted in dark mode), so the host frame stays logical and the caller
+    // may redraw at once (both the shadow and the shadow-free contracts hold).
+    // Like the shadow-free path, the controller RAM stays the differential
+    // baseline (prev = nullptr): it holds the previous frame from the last refresh.
+    const uint8_t* copy = fillAsyncCopy();
+    _refreshPending = _driver->displayStart(_bus, copy, nullptr, toInternal(mode), turnOffScreen);
+    _pendingSingleBufferFrame = copy;
     _shadowValid = false;
     return;
   }
