@@ -201,11 +201,11 @@ static void testInvertedAsync() {
     assert(std::memcmp(display.getFrameBuffer(),content.data(),content.size())==0);
     if (redraw) {
       // Lending the frame as build scratch must not wait for a refresh that
-      // reads only the inverted copy, and must not reach the panel.
+      // reads only the private copy (either polarity), and must not reach the panel.
       uint32_t size=0;
       uint8_t* scratch=display.lendBuildStorage(&size);
       assert(scratch!=nullptr && size==content.size());
-      assert(display.isRefreshPending()==inverted);
+      assert(display.isRefreshPending());
       std::memset(scratch,0x5A,size);
       display.returnBuildStorage();
       std::memcpy(display.getFrameBuffer(),other.data(),other.size());
@@ -217,7 +217,7 @@ static void testInvertedAsync() {
     assert(!planes.empty());
     if (inverted) {
       display.setInverted(false);
-      assert(display._invertedFrame==nullptr);
+      assert(display._asyncCopy!=nullptr);  // light mode keeps using the copy
     }
 #else
     if (inverted) {
@@ -233,7 +233,7 @@ static void testInvertedAsync() {
   };
   const auto light=run(false,inv,false);
   const auto dark=run(true,img,true);
-  // Light mode: the lend waits for the refresh, so the redraw after it is not sent either.
+  // Light mode: the refresh reads the copy, so the lend and the redraw after it are not sent.
   const auto lightLend=run(false,inv,true);
   assert(light.size()==lightLend.size());
   for (size_t i=0; i<light.size(); ++i)
