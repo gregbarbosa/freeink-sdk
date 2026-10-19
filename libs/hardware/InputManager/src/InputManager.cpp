@@ -1915,13 +1915,38 @@ void InputManager::beginGt911() {
     // ON level: HIGH for active-high enables (Sticky), LOW for active-low (X4
     // Pro GPIO2).
     digitalWrite(t.powerEnable, t.powerEnableActiveHigh ? HIGH : LOW);
-    delay(50);
+    touchPowerOnMs = millis();
+    if (!touchProbeDeferred) delay(50);
   }
 
   if (t.sda >= 0 && t.scl >= 0) {
     Wire.begin(t.sda, t.scl, 400000);
     Wire.setTimeOut(10);
   }
+
+  if (touchProbeDeferred) {
+    // The bus keeps the speed and timeout set here and by later users; only
+    // the waits move to finishTouchBegin().
+    touchProbePending = true;
+    return;
+  }
+  probeGt911();
+}
+
+void InputManager::finishTouchBegin() {
+  if (!touchProbePending) return;
+  touchProbePending = false;
+  const auto& t = BoardConfig::ACTIVE.touch;
+  // Same 50 ms rail settle begin() would have waited, counted from power-on.
+  if (t.powerEnable >= 0) {
+    const unsigned long elapsed = millis() - touchPowerOnMs;
+    if (elapsed < 50) delay(50 - elapsed);
+  }
+  probeGt911();
+}
+
+void InputManager::probeGt911() {
+  const auto& t = BoardConfig::ACTIVE.touch;
 
   auto resetWithIntLevel = [&](const uint8_t level) {
     if (t.reset < 0 || t.irq < 0) return;

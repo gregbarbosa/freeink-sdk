@@ -20,6 +20,12 @@ class InputManager {
  public:
   InputManager();
   void begin();
+  // Boot-time option: begin() powers the touch controller and sets up I2C but
+  // leaves the reset/address-select sequence and probe (about 170 ms of fixed
+  // waits on GT911) to finishTouchBegin(), so a caller can run them while the
+  // panel refreshes. Touch reports nothing until then. Call before begin().
+  void deferTouchProbe() { touchProbeDeferred = true; }
+  void finishTouchBegin();
   uint8_t getState();
 
   // Call regularly from the main loop to update button and touch edge state.
@@ -395,6 +401,10 @@ class InputManager {
 
   bool touchDataEnabled = false;         // I2C up, controller present
   uint8_t gt911Addr = 0;                 // resolved GT911 address (0 until probed)
+  bool touchProbeDeferred = false;       // deferTouchProbe(): probe in finishTouchBegin()
+  bool touchProbePending = false;        // GT911 powered, reset/probe not yet run
+  unsigned long touchPowerOnMs = 0;      // when the GT911 rail was switched on
+  void probeGt911();
   unsigned long touchIrqPulseUntil = 0;  // synthesized-confirm window after a press
   unsigned long touchReadAt = 0;         // next scheduled I2C poll
   unsigned long touchReleaseAt = 0;
