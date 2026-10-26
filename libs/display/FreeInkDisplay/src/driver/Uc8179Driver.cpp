@@ -217,6 +217,8 @@ void Uc8179Driver::restoreBwConfiguration(EpdBus &bus) {
 }
 
 void Uc8179Driver::begin(EpdBus& bus) {
+  _preDrfPending = false;
+  _basePlanesPending = 0;
   _directGrayOnPanel = false;
   _directGrayConfigured = false;
   _directGrayPass = false;
@@ -248,6 +250,9 @@ void Uc8179Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, 
 
 void Uc8179Driver::transitionGrayscaleBase(EpdBus& bus, const uint8_t* fb, bool turnOff) {
   if (!fb) return;
+  // DTM1 must hold the previous base; DTM2 receives the new one below.
+  flushBasePlanes(bus, BASE_DTM1);
+  _basePlanesPending = 0;
   _grayBaseValid = false;
   _absoluteGrayPlanes = false;
   if (_grayBase != nullptr) {
@@ -263,15 +268,21 @@ void Uc8179Driver::transitionGrayscaleBase(EpdBus& bus, const uint8_t* fb, bool 
   runGrayscalePrecondition(bus);
 
   // Keep the generic B/W baseline coherent in case no AA pass follows (Home or
-  // a menu). An AA upload may immediately overwrite these planes; its cached
-  // B/W snapshot above remains intact.
-  streamPlane(bus, CMD_DTM1, fb);
+  // a menu). An AA upload overwrites DTM1 at once, so with a snapshot the base
+  // is only owed and written by the next operation that reads DTM1.
+  if (_grayBaseValid) {
+    _basePlanesPending = BASE_DTM1;
+  } else {
+    finishPrecondition(bus);
+    streamPlane(bus, CMD_DTM1, fb);
+  }
   _oldPlaneValid = true;
   _bwPlanesSynced = true;
   _redriveAfterGray = false;
   _needFullClear = false;
 
   if (turnOff && _isScreenOn) {
+    flushBasePlanes(bus, BASE_DTM1);
     bus.cmd(CMD_POWER_OFF);
     bus.waitBusy(" 8179_gray_base_POF");
     _isScreenOn = false;
@@ -343,6 +354,9 @@ void Uc8179Driver::streamPlaneXor(EpdBus& bus, uint8_t ramCmd, const uint8_t* lh
 }
 
 bool Uc8179Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
+  // A Fast refresh diffs against DTM1; DTM2 is rewritten below.
+  flushBasePlanes(bus, BASE_DTM1);
+  _basePlanesPending = 0;
   const bool paintDestination = _directGrayOnPanel;
   _directGrayOnPanel = false;
   restoreBwConfiguration(bus);
@@ -486,6 +500,8 @@ void Uc8179Driver::requestResync(uint8_t settlePasses) {
 void Uc8179Driver::skipInitialResync() { _needFullClear = false; }
 
 void Uc8179Driver::deepSleep(EpdBus& bus) {
+  finishPrecondition(bus);
+  _basePlanesPending = 0;  // deep sleep loses controller RAM; wake repaints
   _directGrayOnPanel = false;
   _absoluteInput = false;
   _directGrayPass = false;
@@ -550,11 +566,27 @@ void Uc8179Driver::runGrayscalePrecondition(EpdBus& bus) {
     _isScreenOn = true;
   }
   bus.cmd(CMD_DISPLAY_REFRESH);
+  _preDrfPending = true;  // finishPrecondition() waits and leaves partial mode
+}
+
+void Uc8179Driver::finishPrecondition(EpdBus& bus) {
+  if (!_preDrfPending) return;
+  _preDrfPending = false;
   bus.waitBusy(" 8179_gray_pre_DRF");
   bus.cmd(CMD_PARTIAL_OUT);
   bus.cmd(CMD_VCOM_DATA_INTERVAL);
   bus.data(_cfg.cdiIdle);
   bus.data(CDI_INTERVAL);
+}
+
+void Uc8179Driver::flushBasePlanes(EpdBus& bus, uint8_t planes) {
+  finishPrecondition(bus);
+  planes &= _basePlanesPending;
+  if (planes == 0) return;
+  bus.waitBusy(" 8179_base_flush");  // RAM writes are dropped while BUSY
+  if (planes & BASE_DTM1) streamPlane(bus, CMD_DTM1, _grayBase);
+  if (planes & BASE_DTM2) streamPlane(bus, CMD_DTM2, _grayBase);
+  _basePlanesPending = static_cast<uint8_t>(_basePlanesPending & ~planes);
 }
 
 void Uc8179Driver::preconditionGrayscale(EpdBus& bus, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
@@ -571,6 +603,8 @@ void Uc8179Driver::preconditionGrayscale(EpdBus& bus, uint16_t x, uint16_t y, ui
 
 void Uc8179Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode mode, RefreshMode fallback, bool turnOff) {
   if (mode == GrayscaleMode::Direct) {
+    finishPrecondition(bus);
+    _basePlanesPending = 0;  // Direct writes both complete planes
     configureDirectGrayscale(bus);
     _absoluteInput = true;
     _directGrayPass = true;
@@ -600,6 +634,8 @@ void Uc8179Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode 
 void Uc8179Driver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
   if (!lsb) return;
   if (_absoluteInput) {
+    finishPrecondition(bus);
+    _basePlanesPending = 0;
     bus.waitBusy(" absolute plane");
     streamPlane(bus, CMD_DTM1, lsb, false);
     if (_directGrayPass)
@@ -607,7 +643,11 @@ void Uc8179Driver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
     _bwPlanesSynced = false;
     return;
   }
-  bus.waitBusy(" 8179_gray_lsb");  // prior base refresh must finish before RAM writes
+  // Prior base refresh must finish before RAM writes. A base still owed to DTM2
+  // is written first: plane0 below is built in place over _grayBase.
+  flushBasePlanes(bus, BASE_DTM2);
+  _basePlanesPending = 0;
+  bus.waitBusy(" 8179_gray_lsb");
   _absoluteGrayPlanes = false;
   if (_grayBaseValid) {
     // Factory firmware feeds the AA LUT absolute selectors, written here as
@@ -633,6 +673,7 @@ void Uc8179Driver::copyGrayscaleLsb(EpdBus& bus, const uint8_t* lsb) {
 void Uc8179Driver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
   if (!msb) return;
   if (_absoluteInput) {
+    finishPrecondition(bus);
     bus.waitBusy(" absolute plane");
     streamPlane(bus, CMD_DTM2, msb, false);
     if (_directGrayPass)
@@ -640,6 +681,7 @@ void Uc8179Driver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
     _bwPlanesSynced = false;
     return;
   }
+  finishPrecondition(bus);
   bus.waitBusy(" 8179_gray_msb");
   if (_absoluteGrayPlanes) {
     // With plane0=(base|maskLsb), stock plane1 is plane0 XOR maskMsb:
@@ -661,6 +703,7 @@ void Uc8179Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, con
                                bool factoryMode) {
   // fb = the reader's current frame; used to re-seed the B/W baseline below.
   (void)lut;          // waveform comes from the built-in gray LUT set (kGrayLuts)
+  finishPrecondition(bus);
 
   // The base refresh must be fully complete before we upload LUTs / stream — the
   // controller drops LUT/DTM/DRF writes while BUSY.
@@ -739,8 +782,10 @@ void Uc8179Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, con
   // preserving the next transition's old frame, this prevents a stale gray
   // selector plane from being reused by a later refresh (especially sleep).
   if (_grayBaseValid) {
+    // DTM1 now, while the reader is idle: the next page's transition reads it
+    // first thing. DTM2 is only owed: that transition rewrites it.
     streamPlane(bus, CMD_DTM1, _grayBase);
-    streamPlane(bus, CMD_DTM2, _grayBase);
+    _basePlanesPending = BASE_DTM2;
     _oldPlaneValid = true;
     _bwPlanesSynced = true;
     _needFullClear = false;
@@ -765,6 +810,7 @@ void Uc8179Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, con
 }
 
 void Uc8179Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
+  finishPrecondition(bus);
   bus.waitBusy(" 8179_gray_cleanup");
   _absoluteInput = false;
   _directGrayPass = false;
@@ -786,6 +832,7 @@ void Uc8179Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
   if (_bwPlanesSynced && _oldPlaneValid) return;
   // Compatibility fallback when no PSRAM base snapshot was available. Stock
   // restores both planes, not only DTM1.
+  _basePlanesPending = 0;
   streamPlane(bus, CMD_DTM1, bw);
   streamPlane(bus, CMD_DTM2, bw);
   _oldPlaneValid = true;
