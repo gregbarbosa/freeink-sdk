@@ -402,10 +402,33 @@ bool Uc8179Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* p
     bus.cmd(CMD_PARTIAL_OUT);
   }
 
+  // Dark-mode Half: the frame arrives inverted, so the complement scrub sets a
+  // mostly-black page up as white->black and the OTP GC waveform flashes the
+  // whole panel white. The first Half after a polarity change stays stock.
+  const bool darkHalf = scrub && _darkBackground && !_darkFlashOwed && !paintDestination;
+  if (darkHalf && _darkCleanup == 1 && _oldPlaneValid && !_needFullClear) {
+    // DTM1 already holds the previous displayed (inverted) frame from
+    // displayFinish(); XTF_PRE_BW_MID drives that real previous->new transition
+    // without the OTP flash, as light mode does after an AA page.
+    streamPlane(bus, CMD_DTM2, fb);
+    _redriveAfterGray = false;
+    startPreBwMid(bus);
+    waitWaveformStart(bus);
+    _pendingPartial = true;  // startPreBwMid() entered partial mode
+    _pendingTurnOff = turnOff;
+    _pendingRefresh = true;
+    return true;
+  }
+
   // NEW plane (0x13) = new frame.
   streamPlane(bus, CMD_DTM2, fb);
   if (!fast) {
-    if (scrub) {
+    _darkFlashOwed = false;
+    if (scrub && darkHalf && _darkCleanup == 2) {
+      // Black OLD plane: the dark background selects black->black, and only
+      // the text pixels get a transition. The OTP waveform may still flash BB.
+      bus.fillPlane(CMD_DTM1, 0x00, _tresH, _wb);
+    } else if (scrub) {
       // Charge scrub: target white is driven through BW and target black through
       // WB. No WW/BB pixel is allowed to idle with charge from an older AA page.
       streamPlane(bus, CMD_DTM1, fb, /*invert=*/true);
@@ -456,11 +479,18 @@ void Uc8179Driver::startBwRefresh(EpdBus& bus, bool fast) {
   bus.cmd(CMD_DISPLAY_REFRESH);
   // Confirm the waveform started (BUSY dropped) before returning, so
   // displayFinish() only rides out the completion edge.
-  {
-    const int8_t busyPin = bus.pins().busy;
-    const unsigned long t0 = millis();
-    while (digitalRead(busyPin) == HIGH && millis() - t0 < 50) delay(1);
-  }
+  waitWaveformStart(bus);
+}
+
+void Uc8179Driver::waitWaveformStart(EpdBus& bus) {
+  const int8_t busyPin = bus.pins().busy;
+  const unsigned long t0 = millis();
+  while (digitalRead(busyPin) == HIGH && millis() - t0 < 50) delay(1);
+}
+
+void Uc8179Driver::setBackgroundHint(bool darkBackground) {
+  if (darkBackground != _darkBackground) _darkFlashOwed = true;
+  _darkBackground = darkBackground;
 }
 
 void Uc8179Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
@@ -526,7 +556,11 @@ void Uc8179Driver::runGrayscalePrecondition(EpdBus& bus) {
   // Factory.bin skips XTF_PRE_BW_MID for its first AA page. Callers must have
   // retained the previous B/W base in DTM1 and loaded the new base into DTM2.
   if (!_oldPlaneValid || !_grayRefreshedOnce) return;
+  startPreBwMid(bus);
+  _preDrfPending = true;  // finishPrecondition() waits and leaves partial mode
+}
 
+void Uc8179Driver::startPreBwMid(EpdBus& bus) {
   bus.waitBusy(" 8179_gray_pre_ready");
   bus.cmd(CMD_PARTIAL_IN);
   const uint16_t xEnd = static_cast<uint16_t>(_w - 1);
@@ -566,7 +600,6 @@ void Uc8179Driver::runGrayscalePrecondition(EpdBus& bus) {
     _isScreenOn = true;
   }
   bus.cmd(CMD_DISPLAY_REFRESH);
-  _preDrfPending = true;  // finishPrecondition() waits and leaves partial mode
 }
 
 void Uc8179Driver::finishPrecondition(EpdBus& bus) {
