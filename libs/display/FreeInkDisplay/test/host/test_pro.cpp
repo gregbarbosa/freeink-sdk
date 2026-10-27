@@ -591,6 +591,63 @@ static void testUc8179DeferredBaseWork() {
   driver.displayFinish(bus, page1.data());
 }
 
+static void testUc8179DarkCleanup() {
+  const auto page1 = frame(5), page2 = frame(77);
+  auto settled = [&](uint8_t arm, bool dark) {
+    auto* d = new Uc8179Driver();
+    freeink::EpdBus b;
+    d->begin(b);
+    d->_darkCleanup = arm;
+    d->_oldPlaneValid = true;
+    d->_needFullClear = false;
+    d->setBackgroundHint(dark);
+    return d;
+  };
+  for (uint8_t arm : {0, 1, 2}) {
+    Uc8179Driver* driver = settled(arm, true);
+    freeink::EpdBus bus;
+    // The first Half after a polarity change is always the stock complement scrub.
+    assert(driver->_darkFlashOwed);
+    driver->displayStart(bus, page1.data(), nullptr, RefreshMode::Half, false);
+    assert(lastPlane(bus, 0x10)[100 * 60] == uint8_t(~page1[100 * 419]));
+    assert(indexOf(bus, 0x20) == bus.writes.size());
+    driver->displayFinish(bus, page1.data());
+    assert(!driver->_darkFlashOwed);
+
+    bus.clear();
+    driver->displayStart(bus, page2.data(), nullptr, RefreshMode::Half, false);
+    const size_t drf = indexOf(bus, 0x12);
+    assert(drf < bus.writes.size());
+    if (arm == 1) {
+      // XTF_PRE_BW_MID over the retained previous frame: no DTM1 write and the
+      // external LUT (REG=1) instead of the OTP GC scrub.
+      assert(indexOf(bus, 0x10) == bus.writes.size());
+      assert(indexOf(bus, 0x20) < drf && indexOf(bus, 0x91) < drf);
+      assert(lastRegister(bus, 0x00) == driver->_cfg.psr0);
+      bus.clear();
+      driver->displayFinish(bus, page2.data());
+      assert(indexOf(bus, 0x92) < indexOf(bus, 0x10));  // PTOUT, then DTM1 = new frame
+    } else if (arm == 2) {
+      const auto& old = lastPlane(bus, 0x10);
+      assert(std::all_of(old.begin(), old.end(), [](uint8_t v) { return v == 0x00; }));
+      assert(lastRegister(bus, 0x00) == uint8_t(driver->_cfg.psr0 & 0xDF));
+      driver->displayFinish(bus, page2.data());
+    } else {
+      assert(lastPlane(bus, 0x10)[100 * 60] == uint8_t(~page2[100 * 419]));
+      driver->displayFinish(bus, page2.data());
+    }
+    delete driver;
+
+    // Light mode keeps the stock scrub for every arm.
+    driver = settled(arm, false);
+    bus.clear();
+    driver->displayStart(bus, page2.data(), nullptr, RefreshMode::Half, false);
+    assert(lastPlane(bus, 0x10)[100 * 60] == uint8_t(~page2[100 * 419]));
+    driver->displayFinish(bus, page2.data());
+    delete driver;
+  }
+}
+
 static void testUc8179GrayShadeSplit() {
   Uc8179Driver driver;
   freeink::EpdBus bus;
@@ -1191,6 +1248,7 @@ int main(int argc, char** argv) {
   testDeferredGrayFacadeUsesCurrentDrawFrame();
   testUc8179GrayShadeSplit();
   testUc8179DeferredBaseWork();
+  testUc8179DarkCleanup();
   testUc8279X4WaveformSelection();
   testDirectSleep<Uc8179Driver>();
   testDirectSleep<Uc8279X4Driver>();

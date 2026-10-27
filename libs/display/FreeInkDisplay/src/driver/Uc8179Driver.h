@@ -20,6 +20,13 @@
 
 #include "PanelDriver.h"
 
+// Dark-mode Half cleanup (SpeedInk arms). 0 = stock OTP GC scrub with the
+// complement in DTM1 (flashes white over a dark page); 1 = XTF_PRE_BW_MID
+// previous->new transition, no OTP flash; 2 = OTP GC with a black DTM1.
+#ifndef SPEEDINK_DARK_CLEANUP
+#define SPEEDINK_DARK_CLEANUP 0
+#endif
+
 namespace freeink {
 
 struct Uc8179Config {
@@ -77,6 +84,7 @@ class Uc8179Driver : public PanelDriver {
   bool supportsAsyncDisplay() const override { return true; }
 
   void requestResync(uint8_t settlePasses) override;
+  void setBackgroundHint(bool darkBackground) override;
   void skipInitialResync() override;
 
   // --- 4-level grayscale (anti-aliasing) ---
@@ -129,6 +137,12 @@ class Uc8179Driver : public PanelDriver {
   void transitionGrayscaleBaseFinish(EpdBus& bus, const uint8_t* fb, bool turnOff, bool pending);
   bool _pendingGrayBase = false;
   bool _pendingGrayPre = false;
+  // Load XTF_PRE_BW_MID and start its DRF over the planes already in RAM.
+  // Returns once the waveform has started; the caller owns the wait.
+  void startPreBwMid(EpdBus& bus);
+  // Wait (at most 50 ms) for BUSY to drop so a later completion wait sees the
+  // waveform's end edge, not the idle level before it starts.
+  void waitWaveformStart(EpdBus& bus);
   // Blocking, non-flashing B/W transition used by a Fast page immediately
   // after AA. The generic reader path does not call displayGrayscaleBase(), so
   // display() routes its post-AA Fast base here as well.
@@ -183,6 +197,12 @@ class Uc8179Driver : public PanelDriver {
   // XTF_PRE_BW_MID pre-pass only for that first page. AA activation itself uses
   // CDI 0x29 every time; 0xA9 is restored only after B/W/preconditioning passes.
   bool _grayRefreshedOnce = false;
+  // Dark-mode Half cleanup arm (see SPEEDINK_DARK_CLEANUP).
+  uint8_t _darkCleanup = SPEEDINK_DARK_CLEANUP;
+  bool _darkBackground = false;
+  // Set on every polarity change: the next Half stays the stock flashing scrub
+  // so the first dark (or light) page starts from a clean panel.
+  bool _darkFlashOwed = false;
 
   // Async split state (see Uc8279Driver for the contract).
   bool _pendingRefresh = false;
