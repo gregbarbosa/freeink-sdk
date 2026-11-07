@@ -2,6 +2,9 @@
 
 #include <BoardConfig.h>
 #include <driver/gpio.h>
+#include <esp_timer.h>
+
+#include <cstring>
 #if defined(ARDUINO) && defined(CONFIG_PM_ENABLE) && CONFIG_PM_ENABLE
 #include <esp_pm.h>
 #endif
@@ -80,6 +83,47 @@ static void IRAM_ATTR epdBusyIsr() {
   if (woken) portYIELD_FROM_ISR();
 }
 
+EpdBus::PerfHook EpdBus::s_perfHook = nullptr;
+
+namespace {
+// Reports only the outermost transfer/wait to EpdBus::s_perfHook. The bus is
+// driven from one task at a time, so plain depth counters suffice.
+uint8_t s_perfXferDepth = 0;
+uint8_t s_perfBusyDepth = 0;
+
+// Profiler classification only: does this BUSY wait end a visible waveform?
+// Drivers tag waveform waits with DRF/refresh/gray; power and setup waits
+// (PON/POF/power/ready) are BUSY time but do not change the image.
+bool isRefreshWaitTag(const char* tag) {
+  if (tag == nullptr) return false;
+  if (strstr(tag, "POF") || strstr(tag, "PON") || strstr(tag, "power") || strstr(tag, "ready")) return false;
+  return strstr(tag, "DRF") || strstr(tag, "refresh") || strstr(tag, "gray");
+}
+
+class PerfSpan {
+ public:
+  PerfSpan(uint8_t kind, uint32_t bytes) : _kind(kind), _bytes(bytes) {
+    uint8_t& depth = _kind == 0 ? s_perfXferDepth : s_perfBusyDepth;  // kinds 1 and 2 share a depth
+    _outer = EpdBus::s_perfHook != nullptr && depth == 0;
+    depth++;
+    if (_outer) _t0 = static_cast<uint64_t>(esp_timer_get_time());
+  }
+  ~PerfSpan() {
+    uint8_t& depth = _kind == 0 ? s_perfXferDepth : s_perfBusyDepth;  // kinds 1 and 2 share a depth
+    depth--;
+    if (_outer && EpdBus::s_perfHook != nullptr) {
+      EpdBus::s_perfHook(_kind, _t0, static_cast<uint64_t>(esp_timer_get_time()), _bytes);
+    }
+  }
+
+ private:
+  uint8_t _kind;
+  uint32_t _bytes;
+  bool _outer = false;
+  uint64_t _t0 = 0;
+};
+}  // namespace
+
 EpdBus::Transaction::Transaction(EpdBus& bus) : _bus(&bus), _pmLock(bus), _active(true) {
   SPI.beginTransaction(_bus->_spi);
 }
@@ -114,20 +158,26 @@ void EpdBus::Transaction::end() {
   _active = false;
 }
 
-uint8_t EpdBus::Transaction::transfer(uint8_t d) { return SPI.transfer(d); }
+uint8_t EpdBus::Transaction::transfer(uint8_t d) {
+  PerfSpan perf(0, 1);
+  return SPI.transfer(d);
+}
 
 void EpdBus::Transaction::cmd(uint8_t c) {
+  PerfSpan perf(0, 1);
   digitalWrite(_bus->_pins.dc, LOW);
   SPI.transfer(c);
   digitalWrite(_bus->_pins.dc, HIGH);
 }
 
 void EpdBus::Transaction::data(uint8_t d) {
+  PerfSpan perf(0, 1);
   digitalWrite(_bus->_pins.dc, HIGH);
   SPI.transfer(d);
 }
 
 void EpdBus::Transaction::writeBytes(const uint8_t* d, uint16_t len) {
+  PerfSpan perf(0, len);
   digitalWrite(_bus->_pins.dc, HIGH);
   SPI.writeBytes(d, len);
 }
@@ -241,6 +291,7 @@ EpdBus::Transaction EpdBus::beginTxn() {
 }
 
 void EpdBus::cmd(uint8_t c) {
+  PerfSpan perf(0, 1);
   auto txn = transaction();
   digitalWrite(_pins.dc, LOW);
   digitalWrite(_pins.cs, LOW);
@@ -248,6 +299,7 @@ void EpdBus::cmd(uint8_t c) {
 }
 
 void EpdBus::data(uint8_t d) {
+  PerfSpan perf(0, 1);
   auto txn = transaction();
   digitalWrite(_pins.dc, HIGH);
   digitalWrite(_pins.cs, LOW);
@@ -255,6 +307,7 @@ void EpdBus::data(uint8_t d) {
 }
 
 void EpdBus::data(const uint8_t* d, uint16_t len) {
+  PerfSpan perf(0, len);
   auto txn = transaction();
   digitalWrite(_pins.dc, HIGH);
   digitalWrite(_pins.cs, LOW);
@@ -262,6 +315,7 @@ void EpdBus::data(const uint8_t* d, uint16_t len) {
 }
 
 void EpdBus::cmdData(uint8_t c, const uint8_t* d, uint16_t len) {
+  PerfSpan perf(0, 1u + len);
   auto txn = transaction();
   digitalWrite(_pins.cs, LOW);
   digitalWrite(_pins.dc, LOW);
@@ -295,6 +349,7 @@ void EpdBus::createPmLocks() {
 void EpdBus::waitBusy(const char* tag) { waitBusy(_busy, tag); }
 
 void EpdBus::waitBusy(BusyPolarity p, const char* tag) {
+  PerfSpan perf(isRefreshWaitTag(tag) ? 2 : 1, 0);
   const unsigned long start = millis();
   // Both hooks engage lazily, only once the wait has proven long (see
   // setBusyWaitHooks). longWait gates the slice hook independently of the
@@ -390,6 +445,7 @@ void EpdBus::waitBusy(BusyPolarity p, const char* tag) {
 }
 
 void EpdBus::waitRefreshComplete(const char* tag) {
+  PerfSpan perf(2, 0);
   // The X4 Pro UC production wait is level-based, not edge-qualified. Keep the
   // same one-tick/idle-HIGH rule for refresh completion so a missed assertion
   // edge can never make the caller write RAM while the waveform is still busy.
@@ -475,6 +531,7 @@ void EpdBus::waitRefreshComplete(const char* tag) {
 }
 
 void EpdBus::sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane, uint16_t height, uint16_t widthBytes) {
+  PerfSpan perf(0, 1u + static_cast<uint32_t>(height) * widthBytes);
   cmd(ramCmd);  // own CS pulse
   auto txn = beginTxn();  // single CS-low burst for the whole plane
   for (int y = static_cast<int>(height) - 1; y >= 0; y--) {
@@ -484,6 +541,7 @@ void EpdBus::sendPlaneFlipped(uint8_t ramCmd, const uint8_t* plane, uint16_t hei
 
 void EpdBus::sendPlaneFlippedInverted(uint8_t ramCmd, const uint8_t* plane, uint16_t height,
                                       uint16_t widthBytes) {
+  PerfSpan perf(0, 1u + static_cast<uint32_t>(height) * widthBytes);
   // Streams ~plane[i] row-reversed without a host-side copy of the inverted
   // frame (the C3 boards have no RAM to spare for one). Same single CS-low
   // burst contract as sendPlaneFlipped().
@@ -505,6 +563,7 @@ void EpdBus::sendPlaneFlippedInverted(uint8_t ramCmd, const uint8_t* plane, uint
 }
 
 void EpdBus::fillPlane(uint8_t ramCmd, uint8_t fillByte, uint16_t height, uint16_t widthBytes) {
+  PerfSpan perf(0, 1u + static_cast<uint32_t>(height) * widthBytes);
   // Reusable constant-fill chunk; wide rows are written in multiple bursts so a
   // widthBytes larger than the chunk is streamed in full (no silent truncation).
   uint8_t chunk[128];
