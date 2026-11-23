@@ -663,7 +663,9 @@ void Uc8179Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMode 
     _directGrayPlanes = 0;
     if (fallback != RefreshMode::Fast || _needFullClear) display(bus, fb, nullptr, fallback, false);
     _absoluteInput = false;
-    _basePlanesPending = 0;  // the one-pass text AA writes both planes
+    // A skipped text AA pass falls back to a Fast diff against DTM1
+    // (cleanupGrayscaleBuffers), so an owed DTM1 base is written first.
+    flushBasePlanes(bus, BASE_DTM1);
     _textAa.begin(fb);
     return;
   }
@@ -775,6 +777,7 @@ void Uc8179Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, con
   if (_textAa.active()) {
     if (!_textAa.compose()) { _textAa.invalidate(); _needFullClear = true; return; }
     bus.waitBusy("8179 text ready");
+    _basePlanesPending = 0;  // both planes are rewritten below
     streamPlane(bus, CMD_DTM1, _textAa.low());
     streamPlane(bus, CMD_DTM2, _textAa.high());
     bus.cmd(CMD_PANEL_SETTING);

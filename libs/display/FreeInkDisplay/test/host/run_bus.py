@@ -62,6 +62,10 @@ inline FakeSPI SPI;
     (root / "BoardConfig.h").write_text('''#pragma once
 namespace BoardConfig { inline bool isOnePage() { return false; } }
 ''')
+    (root / "esp_timer.h").write_text('''#pragma once
+#include "Arduino.h"
+inline int64_t esp_timer_get_time() { return static_cast<int64_t>(nowUs); }
+''')
     (root / "driver/gpio.h").write_text('''#pragma once
 using gpio_num_t = int;
 inline void gpio_hold_dis(gpio_num_t) {}
