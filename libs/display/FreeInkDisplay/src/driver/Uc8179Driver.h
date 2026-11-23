@@ -133,6 +133,13 @@ class Uc8179Driver : public PanelDriver {
   // after AA. The generic reader path does not call displayGrayscaleBase(), so
   // display() routes its post-AA Fast base here as well.
   void transitionGrayscaleBase(EpdBus& bus, const uint8_t* fb, bool turnOff);
+  // Base planes owed to controller RAM are written from _grayBase only when an
+  // operation reads them (a following AA pass overwrites them anyway). The
+  // host-side overlap with the precondition DRF is upstream's deferred
+  // grayscale base (displayGrayscaleBaseStart / transitionGrayscaleBaseFinish).
+  void flushBasePlanes(EpdBus& bus, uint8_t planes);
+  static constexpr uint8_t BASE_DTM1 = 1;
+  static constexpr uint8_t BASE_DTM2 = 2;
 
   const Uc8179Config& _cfg;
 
@@ -149,6 +156,7 @@ class Uc8179Driver : public PanelDriver {
   // light=(0,1), white=(1,1). The allocation temporarily holds absolute plane0,
   // then copyGrayscaleMsb() recovers the clean B/W base for stock's RAM restore.
   uint8_t* _grayBase = nullptr;
+  uint8_t _basePlanesPending = 0;  // BASE_DTM1/BASE_DTM2 owed from _grayBase
   bool _grayBaseValid = false;
   bool _absoluteGrayPlanes = false;
   bool _absoluteInput = false;

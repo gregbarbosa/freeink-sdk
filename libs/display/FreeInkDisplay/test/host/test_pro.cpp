@@ -533,6 +533,64 @@ static void testUltraChipAbsolute(bool reverse, unsigned gateOffset, bool invert
     }
 }
 
+// After an AA page, the next AA page must: write DTM1 (previous base) and DTM2
+// (new base), run XTF_PRE_BW_MID (upstream's deferred base start/finish), and
+// not write DTM1 again after it: the AA pass overwrites DTM1. After the gray
+// DRF only DTM1 is restored (DTM2 is rewritten by the next refresh).
+static size_t indexOf(const freeink::EpdBus& bus, uint8_t command, size_t from = 0) {
+  for (size_t i = from; i < bus.writes.size(); ++i)
+    if (bus.writes[i].command == command) return i;
+  return bus.writes.size();
+}
+
+static void testUc8179DeferredBaseWork() {
+  Uc8179Driver driver;
+  freeink::EpdBus bus;
+  driver.begin(bus);
+  assert(driver._grayBase != nullptr);
+  const auto page1 = frame(5), page2 = frame(77), lsb = frame(13), msb = frame(29);
+  // Settle as after a completed AA page whose base is page1.
+  driver._grayRefreshedOnce = true;
+  driver._oldPlaneValid = true;
+  driver._needFullClear = false;
+  driver._redriveAfterGray = true;
+  memcpy(driver._grayBase, page1.data(), page1.size());
+  driver._grayBaseValid = true;
+  driver._basePlanesPending = Uc8179Driver::BASE_DTM1 | Uc8179Driver::BASE_DTM2;
+
+  bus.clear();
+  assert(driver.displayGrayscaleBaseStart(bus, page2.data(), RefreshMode::Fast, false));
+  const size_t dtm1 = indexOf(bus, 0x10), dtm2 = indexOf(bus, 0x13), drf = indexOf(bus, 0x12);
+  assert(dtm1 < dtm2 && dtm2 < drf && drf < bus.writes.size());
+  assert(bus.writes[dtm1].bytes[100 * 60] == page1[100 * 419]);  // previous base, row-reversed
+  assert(indexOf(bus, 0x92, drf) == bus.writes.size());          // still in partial mode
+  driver.displayFinish(bus, page2.data());
+  assert(indexOf(bus, 0x92, drf) < bus.writes.size());   // PTOUT at finish
+  assert(indexOf(bus, 0x10, drf) == bus.writes.size());  // no DTM1 after the DRF
+  assert(driver._basePlanesPending == Uc8179Driver::BASE_DTM1);
+
+  bus.clear();
+  driver.copyGrayscaleLsb(bus, lsb.data());
+  assert(indexOf(bus, 0x10) < bus.writes.size());
+  assert(indexOf(bus, 0x10, indexOf(bus, 0x10) + 1) == bus.writes.size());  // one DTM1 write
+  assert(driver._basePlanesPending == 0);
+  driver.copyGrayscaleMsb(bus, msb.data());
+
+  bus.clear();
+  driver.displayGray(bus, page2.data(), false, nullptr, false);
+  const size_t grayDrf = indexOf(bus, 0x12);
+  assert(grayDrf < bus.writes.size());
+  assert(indexOf(bus, 0x10, grayDrf) < bus.writes.size() && indexOf(bus, 0x13, grayDrf) == bus.writes.size());
+  assert(driver._basePlanesPending == Uc8179Driver::BASE_DTM2);
+
+  // A menu (plain Fast refresh) rewrites DTM2 and finds DTM1 ready: no base write.
+  bus.clear();
+  driver.displayStart(bus, page1.data(), nullptr, RefreshMode::Fast, false);
+  assert(indexOf(bus, 0x10) == bus.writes.size() && indexOf(bus, 0x13) < bus.writes.size());
+  assert(driver._basePlanesPending == 0);
+  driver.displayFinish(bus, page1.data());
+}
+
 static void testUc8179GrayShadeSplit() {
   Uc8179Driver driver;
   freeink::EpdBus bus;
@@ -1132,6 +1190,7 @@ int main(int argc, char** argv) {
   testDeferredGrayBase();
   testDeferredGrayFacadeUsesCurrentDrawFrame();
   testUc8179GrayShadeSplit();
+  testUc8179DeferredBaseWork();
   testUc8279X4WaveformSelection();
   testDirectSleep<Uc8179Driver>();
   testDirectSleep<Uc8279X4Driver>();
