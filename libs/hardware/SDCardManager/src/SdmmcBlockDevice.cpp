@@ -239,8 +239,10 @@ bool SdmmcBlockDevice::readSectors(Sector_t sector, uint8_t* dst, size_t ns) {
         return true;
       }
       _cacheTags[slot] = UINT32_MAX;
-      if (sdmmc_read_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, first, kCacheChunkSectors) != ESP_OK)
+      if (sdmmc_read_sectors(static_cast<sdmmc_card_t*>(_card), _dmaBuffer, first, kCacheChunkSectors) != ESP_OK) {
+        _readError = true;  // startupError() tells a failed read from an unmountable volume
         return false;
+      }
       memcpy(line, _dmaBuffer, kCacheChunkBytes);
       overlayPending(first, line, kCacheChunkSectors);  // the card is behind the write buffer
       _cacheTags[slot] = chunk;

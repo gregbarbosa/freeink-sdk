@@ -39,6 +39,9 @@ bool SdmmcBlockDevice::readSectors(Sector_t, uint8_t*, size_t) {
   return true;
 }
 bool SdmmcBlockDevice::writeSectors(Sector_t, const uint8_t*, size_t) { return false; }
+// SpeedInk write-behind: nothing is buffered in this stub.
+bool SdmmcBlockDevice::flushWrites() { return true; }
+void SdmmcBlockDevice::setWriteBehind(bool) {}
 Sector_t SdmmcBlockDevice::sectorCount() { return _card && !_dmaBuffer ? 1024 : 0; }
 }  // namespace freeink
 
