@@ -31,7 +31,8 @@ with tempfile.TemporaryDirectory(prefix="freeink-pro-test-") as directory:
         exe = root / (("single" if single else "dual") + ("-psram" if psram else ""))
         command = [os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra",
                    "-Wno-unused-parameter", "-Wno-unused-function", "-DBOARD_HAS_PSRAM=1",
-                   "-DARDUINO=1", "-DFREEINK_DEVICE_METALIO_EINK4=1", "-I"+str(root), "-I"+str(root / "include")]
+                   "-DARDUINO=1", "-DFREEINK_DEVICE_METALIO_EINK4=1", "-DFREEINK_DEVICE_ONEPAGE=1",
+                   "-I"+str(root), "-I"+str(root / "include")]
         if single:
             command += ["-DEINK_DISPLAY_SINGLE_BUFFER_MODE=1"]
         if psram:
@@ -42,6 +43,7 @@ with tempfile.TemporaryDirectory(prefix="freeink-pro-test-") as directory:
         subprocess.run([str(exe)], check=True)
         subprocess.run([str(exe), "sticky"], check=True)
         subprocess.run([str(exe), "metalio"], check=True)
+        subprocess.run([str(exe), "onepage"], check=True)
 
     # Header-check every concrete driver against the shared identity contract.
     # The IT8951 header only needs a declaration for its owned Arduino SPI reference.
