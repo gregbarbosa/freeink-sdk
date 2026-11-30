@@ -108,9 +108,23 @@ int main() {
   reset();
   assert(d.setHold(true));
   put(d, 50, 9);
-  d.setWriteBehind(false);
+  assert(d.setWriteBehind(false));
   assert(!d.held() && cardByte(50) == 9);
-  d.setWriteBehind(true);
+  assert(d.setWriteBehind(true));
+
+  // A failed handoff flush keeps write-behind on, so reads and later writes stay coherent
+  // with the pending sectors instead of writing through underneath them.
+  reset();
+  put(d, 60, 4);
+  fakeCard::failAfterCmds = 0;
+  assert(!d.setWriteBehind(false));
+  assert(d.pendingSectors() == 1 && get(d, 60) == 4);
+  put(d, 60, 5);
+  assert(d.pendingSectors() == 1 && get(d, 60) == 5);
+  fakeCard::failAfterCmds = SIZE_MAX;
+  assert(d.setWriteBehind(false));
+  assert(d.pendingSectors() == 0 && cardByte(60) == 5);
+  assert(d.setWriteBehind(true));
 
   d.end();
   puts("SDMMC held-write tests passed (epochs, overlay, overflow, failed flush, USB handoff)");

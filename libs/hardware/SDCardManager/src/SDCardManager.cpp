@@ -116,9 +116,19 @@ size_t SDCardManager::heldSectors() const { return _dev ? _dev->pendingSectors()
 FsBlockDeviceInterface* SDCardManager::detachFilesystemForRawAccess() {
   if (!initialized || !_dev) return nullptr;
   if (!syncFilesystem()) return nullptr;
+#if FREEINK_SD_SDMMC
+  // A sync does not reach the card while writes are held. Commit them before the volume goes,
+  // so a failure leaves the card mounted rather than handing USB-MSC a card behind the buffer.
+  if (!_dev->setHold(false)) return nullptr;
+#endif
   _vol.end();
 #if FREEINK_SD_SDMMC
-  _dev->setWriteBehind(false);  // USB-MSC writes have no sync points
+  // USB-MSC writes have no sync points. setHold(false) emptied the buffer, so this cannot
+  // normally fail; if it does, the volume is gone and the card stays with this manager.
+  if (!_dev->setWriteBehind(false)) {
+    initialized = false;
+    return nullptr;
+  }
 #endif
   initialized = false;
   cachedTotalBytes = 0;
@@ -130,6 +140,10 @@ FsBlockDeviceInterface* SDCardManager::detachFilesystemForRawAccess() {
 bool SDCardManager::shutdown() {
   if (!initialized || !_dev) return true;
   if (!syncFilesystem()) return false;
+#if FREEINK_SD_SDMMC
+  // end() cannot report a failed flush, so commit held writes while the card is still mounted.
+  if (!_dev->setHold(false)) return false;
+#endif
   // end() only releases the mounted volume; syncFilesystem() must succeed
   // before stopping the host or changing the bus pads.
   _vol.end();

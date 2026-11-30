@@ -8,6 +8,8 @@
 
 namespace {
 unsigned deviceEnds = 0;
+bool deviceFlushFails = false;
+unsigned holdReleases = 0;
 bool failDeviceBegin = false;
 freeink::SdmmcBlockDevice::BeginError deviceBeginError = freeink::SdmmcBlockDevice::BeginError::Unknown;
 }  // namespace
@@ -40,10 +42,15 @@ bool SdmmcBlockDevice::readSectors(Sector_t, uint8_t*, size_t) {
 }
 bool SdmmcBlockDevice::writeSectors(Sector_t, const uint8_t*, size_t) { return false; }
 // SpeedInk write-behind: nothing is buffered in this stub.
-bool SdmmcBlockDevice::flushWrites() { return true; }
-void SdmmcBlockDevice::setWriteBehind(bool) {}
-bool SdmmcBlockDevice::syncDevice() { return true; }
-bool SdmmcBlockDevice::setHold(bool) { return false; }
+// Write-behind stub: a "pending" flush fails while deviceFlushFails is set.
+bool SdmmcBlockDevice::flushWrites() { return !deviceFlushFails; }
+bool SdmmcBlockDevice::setWriteBehind(bool on) { return on || flushWrites(); }
+bool SdmmcBlockDevice::syncDevice() { return true; }  // a held sync does not reach the card
+bool SdmmcBlockDevice::setHold(bool on) {
+  if (on) return false;
+  ++holdReleases;
+  return flushWrites();
+}
 Sector_t SdmmcBlockDevice::sectorCount() { return _card && !_dmaBuffer ? 1024 : 0; }
 }  // namespace freeink
 
@@ -71,7 +78,17 @@ int main() {
     assert(fakeSd::volumeEnds == 0 && deviceEnds == startupDeviceEnds && floatedPins == 0);
   }
   fakeSd::rootOpenFails = fakeSd::rootSyncFails = fakeSd::rootCloseFails = false;
+  // Held writes that cannot reach the card keep the card mounted: shutdown and the raw
+  // handoff fail instead of dropping them in end().
+  deviceFlushFails = true;
+  assert(!manager.shutdown());
+  assert(manager.detachFilesystemForRawAccess() == nullptr);
+  assert(manager.ready());
+  assert(fakeSd::volumeEnds == 0 && deviceEnds == startupDeviceEnds && floatedPins == 0);
+  deviceFlushFails = false;
+  const auto releases = holdReleases;
   assert(manager.shutdown());
+  assert(holdReleases == releases + 1);
   assert(!manager.ready());
   assert(fakeSd::volumeEnds == 1 && deviceEnds == startupDeviceEnds + 1 && floatedPins == 6);
   assert(manager.shutdown());

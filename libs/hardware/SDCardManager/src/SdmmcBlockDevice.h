@@ -47,8 +47,9 @@ class SdmmcBlockDevice : public FsBlockDeviceInterface {
   // While writes are held (setHold), a sync only closes an epoch and returns true.
   bool syncDevice() override;
   // Raw block access (USB-MSC) has no sync points: turn the write buffer off before handing the
-  // card over. begin() turns it back on.
-  void setWriteBehind(bool on);
+  // card over. begin() turns it back on. Turning it off ends any hold and flushes; if that flush
+  // fails, write-behind stays on (reads keep seeing the pending sectors) and this returns false.
+  bool setWriteBehind(bool on);
   // SpeedInk: hold every write in PSRAM across syncs, so a burst of small files costs no card
   // commands until the caller releases it (setHold(false) flushes). Each sync point starts a new
   // epoch: a sector written again in a later epoch gets a new slot instead of an in-place update,

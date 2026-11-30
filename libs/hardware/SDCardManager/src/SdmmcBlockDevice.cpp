@@ -167,7 +167,11 @@ bool SdmmcBlockDevice::begin(const BoardConfig::SdmmcPins& pins) {
 }
 
 void SdmmcBlockDevice::end() {
-  flushWrites();
+  // Callers flush first (SDCardManager::shutdown and the raw handoff fail if they cannot);
+  // a failure here can only be logged before the buffer is freed.
+  if (!flushWrites() && Serial) {
+    Serial.printf("[%lu] [SD] end(): %u pending sectors lost\n", millis(), static_cast<unsigned>(_wbCount));
+  }
   cacheFree();
   if (_card) {
     free(_card);
@@ -411,12 +415,17 @@ bool SdmmcBlockDevice::setHold(bool on) {
   return true;
 }
 
-void SdmmcBlockDevice::setWriteBehind(bool on) {
+bool SdmmcBlockDevice::setWriteBehind(bool on) {
   if (!on) {
     _wbHold = false;
-    flushWrites();
+    if (!flushWrites()) {
+      if (Serial) Serial.printf("[%lu] [SD] write-behind flush failed, %u sectors still pending\n", millis(),
+                                static_cast<unsigned>(_wbCount));
+      return false;
+    }
   }
   _wbEnabled = on && _wbCap != 0;
+  return true;
 }
 
 bool SdmmcBlockDevice::writeThrough(Sector_t sector, const uint8_t* src, size_t ns) {
