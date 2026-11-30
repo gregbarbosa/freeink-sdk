@@ -835,7 +835,10 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
     prev = _piccoOld;
   }
   _piccoGrayPending = false;
-  _pendingFrameSync = _cfg.blackPulseClean && async;
+  // A single-buffer async refresh (prev == nullptr, e.g. from the facade's private PSRAM copy)
+  // has no facade-owned previous frame for the next diff: re-seed BW/RED from the displayed
+  // frame at finish, as the blocking path does after activation. Picco keeps _piccoOld instead.
+  _pendingFrameSync = async && (_cfg.blackPulseClean || (prev == nullptr && !_cfg.piccoWaveforms));
   if (_needsGrayClear) {
     if (mode == RefreshMode::Fast) mode = _cfg.halfSeqOverride ? RefreshMode::Half : RefreshMode::Full;
     _needsGrayClear = false;
@@ -938,8 +941,8 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
   // Stock X4 syncs both controller RAM planes after activation. Do the same in
   // single-buffer mode so the next differential update starts from a matched
   // BW/RED baseline instead of assuming BW survived the refresh unchanged.
-  // (Async updates always come with a facade-owned prev, so this never runs
-  // while a refresh is still in flight.)
+  // Async single-buffer updates run the same sync in displayFinish() (_pendingFrameSync),
+  // after the waveform, so it never runs while a refresh is still in flight.
   if ((prev == nullptr || _cfg.blackPulseClean || grayRecovery) && !async &&
       (!_cfg.piccoWaveforms || grayRecovery)) {
     setRamArea(bus, 0, 0, _w, _h);

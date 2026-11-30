@@ -237,6 +237,49 @@ static void testGrayCleanupBaseline() {
 // plane bytes light mode sends for the inverted image, the host frame must
 // stay logical, and a redraw before finish must not reach the panel. Without
 // the copy (no PSRAM, or dual-buffer) dark mode stays blocking.
+// Two async refreshes in a row: the second must diff against the first. SSD1677 drives only
+// pixels that differ from its RED (old) plane, so RED must hold page B before page C starts;
+// otherwise pixels black only in B are never cleared and B ghosts under C.
+template <typename Driver>
+static void testConsecutiveAsyncBaseline() {
+#if FREEINK_FB_PSRAM && defined(EINK_DISPLAY_SINGLE_BUFFER_MODE)
+  const auto a=frame(1), b=frame(2), c=frame(3);
+  for (const bool inverted : {false, true}) {
+    Driver driver;
+    FreeInkDisplay display(12,11,13,18,14,6);
+    display._driver=&driver;
+    display.begin();
+    display.setInverted(inverted);
+    std::memcpy(display.getFrameBuffer(),a.data(),a.size());
+    display.displayBuffer(FreeInkDisplay::HALF_REFRESH);
+    std::memcpy(display.getFrameBuffer(),b.data(),b.size());
+    display.displayBufferAsync(FreeInkDisplay::FAST_REFRESH);
+    display._bus.clear();  // capture B's finish and all of C
+    display.completeDisplay();
+    std::memcpy(display.getFrameBuffer(),c.data(),c.size());
+    display.displayBufferAsync(FreeInkDisplay::FAST_REFRESH);
+    display.completeDisplay();
+    // Pages as the panel saw them (the copy is inverted in dark mode).
+    auto shown=[&](const Bytes& f) {
+      Bytes out(f.size());
+      for (size_t i=0; i<f.size(); ++i) out[i]=inverted ? uint8_t(~f[i]) : f[i];
+      return out;
+    };
+    const Bytes shownB=shown(b), shownC=shown(c);
+    // RED must hold page B before page C is written to BW (0x24) for its refresh.
+    size_t redB=SIZE_MAX, bwC=SIZE_MAX;
+    for (size_t i=0; i<display._bus.writes.size(); ++i) {
+      const auto& w=display._bus.writes[i];
+      if (w.command==0x26 && w.bytes==shownB && redB==SIZE_MAX) redB=i;
+      if (w.command==0x24 && w.bytes==shownC && bwC==SIZE_MAX) bwC=i;
+    }
+    assert(bwC!=SIZE_MAX);
+    assert(redB<bwC);
+    display.releaseBuffers();
+  }
+#endif
+}
+
 template<class Driver>
 static void testInvertedAsync() {
   const auto img=frame(51), other=frame(88);
@@ -1393,5 +1436,6 @@ int main(int argc, char** argv) {
 #endif
   testInvertedAsync<Ssd1677Driver>();
   testInvertedAsync<Uc8279X4Driver>();
+  testConsecutiveAsyncBaseline<Ssd1677Driver>();
   std::puts("Pro plane bytes, transaction counts, clean refreshes, power state and async frame ownership passed");
 }
