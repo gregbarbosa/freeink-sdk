@@ -106,6 +106,13 @@ bool SDCardManager::begin() {
 
 FsBlockDeviceInterface* SDCardManager::rawBlockDevice() { return _dev; }
 
+#if FREEINK_SD_SDMMC
+bool SDCardManager::holdWrites(const bool on) { return initialized && _dev && _dev->setHold(on); }
+bool SDCardManager::writesHeld() const { return _dev && _dev->held(); }
+bool SDCardManager::flushHeldWrites() { return !_dev || _dev->flush(); }
+size_t SDCardManager::heldSectors() const { return _dev ? _dev->pendingSectors() : 0; }
+#endif
+
 FsBlockDeviceInterface* SDCardManager::detachFilesystemForRawAccess() {
   if (!initialized || !_dev) return nullptr;
   if (!syncFilesystem()) return nullptr;

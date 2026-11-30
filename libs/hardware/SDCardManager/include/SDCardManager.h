@@ -121,6 +121,16 @@ class SDCardManager {
   // owner releases the card. Returns null when unmounted or a checked volume
   // flush fails; a failed flush retains the firmware's mount.
   FsBlockDeviceInterface* detachFilesystemForRawAccess();
+#if FREEINK_SD_SDMMC
+  // SpeedInk: hold card writes in PSRAM across syncs until holdWrites(false), which flushes them
+  // (see SdmmcBlockDevice::setHold). The caller serializes these with every other file operation.
+  // Returns false when no hold buffer exists (holding on) or the flush failed (holding off).
+  bool holdWrites(bool on);
+  bool writesHeld() const;
+  // Writes every held sector now and keeps the hold on.
+  bool flushHeldWrites();
+  size_t heldSectors() const;
+#endif
   // Call after checked file saves have drained all writers. Flushes volume
   // metadata without dropping the mount; failure leaves the card available.
   bool syncFilesystem();

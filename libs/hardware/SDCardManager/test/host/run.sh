@@ -23,3 +23,7 @@ c++ -std=c++17 -Wall -Wextra -Werror ${CXXFLAGS:-} \
   -Istubs -I../../include test_write.cpp ../../src/SDCardManager.cpp \
   -o "$BUILD_DIR/test_write"
 "$BUILD_DIR/test_write"
+c++ -std=c++17 -Wall -Wextra -Werror ${CXXFLAGS:-} -DFREEINK_SD_SDMMC=1 -DUSE_BLOCK_DEVICE_INTERFACE=1 \
+  -Ihold_stubs -Istubs -I../../include test_sdmmc_hold.cpp ../../src/SdmmcBlockDevice.cpp \
+  -o "$BUILD_DIR/test_sdmmc_hold"
+"$BUILD_DIR/test_sdmmc_hold"

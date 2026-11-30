@@ -197,18 +197,46 @@ void SdmmcBlockDevice::cacheInit() {
   }
   for (size_t i = 0; i < chunks; i++) _cacheTags[i] = UINT32_MAX;
   _cacheChunks = chunks;
-  _wbData = static_cast<uint8_t*>(heap_caps_malloc(kWriteBufSectors * kSectorSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  _wbSectors = static_cast<Sector_t*>(malloc(kWriteBufSectors * sizeof(Sector_t)));
+  // The hold buffer: 512 KB of data plus 7 KB of slot tables, all PSRAM (none of it is DMA'd;
+  // flushWrites copies through _dmaBuffer). Falls back to the plain 64 KB buffer without a hold.
+  constexpr uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+  for (const size_t cap : {kHoldBufSectors, kWriteBufSectors}) {
+    _wbData = static_cast<uint8_t*>(heap_caps_malloc(cap * kSectorSize, caps));
+    _wbSectors = static_cast<Sector_t*>(heap_caps_malloc(cap * sizeof(Sector_t), caps));
+    _wbEpochs = static_cast<uint16_t*>(heap_caps_malloc(cap * sizeof(uint16_t), caps));
+    _wbIndex = static_cast<uint16_t*>(heap_caps_malloc(kIndexSize * sizeof(uint16_t), caps));
+    if (_wbData && _wbSectors && _wbEpochs && _wbIndex) {
+      _wbCap = cap;
+      break;
+    }
+    if (_wbData) heap_caps_free(_wbData);
+    if (_wbSectors) heap_caps_free(_wbSectors);
+    if (_wbEpochs) heap_caps_free(_wbEpochs);
+    if (_wbIndex) heap_caps_free(_wbIndex);
+    _wbData = nullptr;
+    _wbSectors = nullptr;
+    _wbEpochs = nullptr;
+    _wbIndex = nullptr;
+  }
   _wbCount = 0;
-  _wbEnabled = _wbData && _wbSectors;
+  _wbEpoch = 0;
+  _wbHold = false;
+  if (_wbIndex) memset(_wbIndex, 0xFF, kIndexSize * sizeof(uint16_t));
+  _wbEnabled = _wbCap != 0;
 }
 
 void SdmmcBlockDevice::cacheFree() {
   if (_wbData) heap_caps_free(_wbData);
-  if (_wbSectors) free(_wbSectors);
+  if (_wbSectors) heap_caps_free(_wbSectors);
+  if (_wbEpochs) heap_caps_free(_wbEpochs);
+  if (_wbIndex) heap_caps_free(_wbIndex);
   _wbData = nullptr;
   _wbSectors = nullptr;
+  _wbEpochs = nullptr;
+  _wbIndex = nullptr;
+  _wbCap = 0;
   _wbCount = 0;
+  _wbHold = false;
   _wbEnabled = false;
   if (_cache) heap_caps_free(_cache);
   if (_cacheTags) free(_cacheTags);
@@ -283,10 +311,32 @@ void SdmmcBlockDevice::updateCachedCopy(Sector_t sector, const uint8_t* src) {
   }
 }
 
+int SdmmcBlockDevice::findSlot(Sector_t sector) const {
+  size_t h = (static_cast<uint32_t>(sector) * 2654435761u) >> (32 - kIndexBits);
+  while (_wbIndex[h] != kNoSlot) {
+    if (_wbSectors[_wbIndex[h]] == sector) return _wbIndex[h];
+    h = (h + 1) & (kIndexSize - 1);
+  }
+  return -1;
+}
+
+// Points `sector`'s index entry at `slot`, the newest copy (replaces an older slot's entry).
+void SdmmcBlockDevice::indexPut(Sector_t sector, uint16_t slot) {
+  size_t h = (static_cast<uint32_t>(sector) * 2654435761u) >> (32 - kIndexBits);
+  while (_wbIndex[h] != kNoSlot && _wbSectors[_wbIndex[h]] != sector) h = (h + 1) & (kIndexSize - 1);
+  _wbIndex[h] = slot;
+}
+
+void SdmmcBlockDevice::indexRebuild() {
+  memset(_wbIndex, 0xFF, kIndexSize * sizeof(uint16_t));
+  for (size_t i = 0; i < _wbCount; i++) indexPut(_wbSectors[i], static_cast<uint16_t>(i));
+}
+
 void SdmmcBlockDevice::overlayPending(Sector_t sector, uint8_t* dst, size_t ns) const {
-  for (size_t i = 0; i < _wbCount; i++) {
-    const Sector_t s = _wbSectors[i];
-    if (s >= sector && s < sector + ns) memcpy(dst + (s - sector) * kSectorSize, _wbData + i * kSectorSize, kSectorSize);
+  if (_wbCount == 0) return;
+  for (size_t n = 0; n < ns; n++) {
+    const int i = findSlot(sector + n);
+    if (i >= 0) memcpy(dst + n * kSectorSize, _wbData + static_cast<size_t>(i) * kSectorSize, kSectorSize);
   }
 }
 
@@ -296,12 +346,17 @@ bool SdmmcBlockDevice::writeSectors(Sector_t sector, const uint8_t* src, size_t 
   for (size_t n = 0; n < ns; n++) {
     const Sector_t s = sector + n;
     const uint8_t* data = src + n * kSectorSize;
-    size_t i = 0;
-    while (i < _wbCount && _wbSectors[i] != s) i++;
-    if (i == _wbCount) {
-      if (_wbCount == kWriteBufSectors && !flushWrites()) return false;
+    const int found = findSlot(s);
+    size_t i;
+    if (found >= 0 && _wbEpochs[found] == _wbEpoch) {
+      i = static_cast<size_t>(found);  // same epoch: update in place
+    } else {
+      const size_t cap = _wbHold ? _wbCap : (_wbCap < kWriteBufSectors ? _wbCap : kWriteBufSectors);
+      if (_wbCount >= cap && !flushWrites()) return false;
       i = _wbCount++;
       _wbSectors[i] = s;
+      _wbEpochs[i] = _wbEpoch;
+      indexPut(s, static_cast<uint16_t>(i));
     }
     memcpy(_wbData + i * kSectorSize, data, kSectorSize);
     updateCachedCopy(s, data);
@@ -323,7 +378,9 @@ bool SdmmcBlockDevice::flushWrites() {
       // Keep the unwritten tail pending so a later sync can retry it.
       memmove(_wbSectors, _wbSectors + i, (_wbCount - i) * sizeof(Sector_t));
       memmove(_wbData, _wbData + i * kSectorSize, (_wbCount - i) * kSectorSize);
+      memmove(_wbEpochs, _wbEpochs + i, (_wbCount - i) * sizeof(uint16_t));
       _wbCount -= i;
+      indexRebuild();
       return false;
     }
     _wbCommands++;
@@ -331,12 +388,35 @@ bool SdmmcBlockDevice::flushWrites() {
     i += run;
   }
   _wbCount = 0;
+  _wbEpoch = 0;
+  memset(_wbIndex, 0xFF, kIndexSize * sizeof(uint16_t));
+  return true;
+}
+
+bool SdmmcBlockDevice::syncDevice() {
+  if (!_wbHold) return flushWrites();
+  // Close the epoch: later writes to a pending sector get a new slot, so the flush passes
+  // through this sync point's card state.
+  if (_wbCount && _wbEpochs[_wbCount - 1] == _wbEpoch) _wbEpoch++;
+  return true;
+}
+
+bool SdmmcBlockDevice::setHold(bool on) {
+  if (!on) {
+    _wbHold = false;
+    return flushWrites();
+  }
+  if (!_wbEnabled || _wbCap < kHoldBufSectors) return false;
+  _wbHold = true;
   return true;
 }
 
 void SdmmcBlockDevice::setWriteBehind(bool on) {
-  if (!on) flushWrites();
-  _wbEnabled = on && _wbData && _wbSectors;
+  if (!on) {
+    _wbHold = false;
+    flushWrites();
+  }
+  _wbEnabled = on && _wbCap != 0;
 }
 
 bool SdmmcBlockDevice::writeThrough(Sector_t sector, const uint8_t* src, size_t ns) {

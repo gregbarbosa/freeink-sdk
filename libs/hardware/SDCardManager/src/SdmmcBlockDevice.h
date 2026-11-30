@@ -44,10 +44,21 @@ class SdmmcBlockDevice : public FsBlockDeviceInterface {
   Sector_t sectorCount() override;
   // Writes are held in a PSRAM buffer and written in merged multi-sector commands when SdFat
   // syncs (every file sync and close calls syncDevice), when the buffer fills, or at end().
-  bool syncDevice() override { return flushWrites(); }
+  // While writes are held (setHold), a sync only closes an epoch and returns true.
+  bool syncDevice() override;
   // Raw block access (USB-MSC) has no sync points: turn the write buffer off before handing the
   // card over. begin() turns it back on.
   void setWriteBehind(bool on);
+  // SpeedInk: hold every write in PSRAM across syncs, so a burst of small files costs no card
+  // commands until the caller releases it (setHold(false) flushes). Each sync point starts a new
+  // epoch: a sector written again in a later epoch gets a new slot instead of an in-place update,
+  // and the flush writes the slots in arrival order. A power cut during the flush so leaves the
+  // card in the state of some earlier sync point, as without the hold. A power cut before the
+  // flush loses every write since setHold(true). Returns false if the hold buffer is missing.
+  bool setHold(bool on);
+  bool held() const { return _wbHold; }
+  size_t pendingSectors() const { return _wbCount; }
+  bool flush() { return flushWrites(); }
   // One-line card and bus description (CID name, manufacturer, bus width, clock) for logs.
   void describe(char* out, size_t n) const;
 
@@ -76,11 +87,24 @@ class SdmmcBlockDevice : public FsBlockDeviceInterface {
   uint32_t _cacheHits = 0;
   uint32_t _cacheMisses = 0;
 
-  // Write buffer, in arrival order. A sector written again while pending is updated in place.
-  static constexpr size_t kWriteBufSectors = 128;  // 64 KB of PSRAM
+  // Write buffer, in arrival order. A sector written again in the same epoch is updated in place.
+  // Without a hold the buffer flushes at kWriteBufSectors; a hold may use all kHoldBufSectors.
+  static constexpr size_t kWriteBufSectors = 128;   // 64 KB
+  static constexpr size_t kHoldBufSectors = 1024;  // 512 KB of PSRAM, allocated once at mount
+  static constexpr size_t kIndexBits = 11;          // 2048 index entries: at most half full
+  static constexpr size_t kIndexSize = size_t{1} << kIndexBits;
+  static constexpr uint16_t kNoSlot = 0xFFFF;
+  int findSlot(Sector_t sector) const;  // newest slot that holds `sector`, or -1
+  void indexPut(Sector_t sector, uint16_t slot);
+  void indexRebuild();
   uint8_t* _wbData = nullptr;
-  Sector_t* _wbSectors = nullptr;
+  Sector_t* _wbSectors = nullptr;  // PSRAM, one per slot
+  uint16_t* _wbEpochs = nullptr;   // PSRAM, epoch of each slot
+  uint16_t* _wbIndex = nullptr;    // PSRAM, sector hash -> newest slot
+  size_t _wbCap = 0;               // slots allocated
   size_t _wbCount = 0;
+  uint16_t _wbEpoch = 0;
+  bool _wbHold = false;
   bool _wbEnabled = false;
   uint32_t _wbFlushes = 0;
   uint32_t _wbCommands = 0;
